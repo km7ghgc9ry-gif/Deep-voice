@@ -184,11 +184,12 @@ static void DVA_ResetRNNoiseStreamState(void) {
 }
 
 /*
- * Control-thread reset is called only while the Roblox microphone is closed.
- * RNNoise model initialization is deliberately kept out of AudioUnitRender.
+ * Request a pipeline reset without touching live audio state from the UI thread.
+ * The next validated capture callback consumes this flag while holding the
+ * render guard and resets only the fixed-size stream adapter.
  */
-static void DVA_ResetRNNoisePipeline(void) {
-    DVA_ResetRNNoiseStreamState();
+static void DVA_RequestRNNoisePipelineReset(void) {
+    atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
 }
 
 static int DVA_RNNoiseProcessStreamFrame(void *context,
@@ -986,11 +987,10 @@ static BOOL DVA_EnsureRNNoiseReady(void) {
 static BOOL DVA_PrepareAudioEffect(BOOL needsPitch, BOOL needsCleanup) {
     if (needsPitch && !DVA_EnsurePitchEngineReady()) return NO;
     if (needsCleanup) {
-        const int alreadyReady =
-            atomic_load_explicit(&DVA_RNNoiseReady, memory_order_acquire);
+        // Create RNNoise once, before enabling the callback. Never call
+        // rnnoise_init() on a state that might still be in use by Core Audio.
         if (!DVA_EnsureRNNoiseReady()) return NO;
-        if (alreadyReady && rnnoise_init(DVA_RNNoiseState, NULL) != 0) return NO;
-        DVA_ResetRNNoisePipeline();
+        DVA_RequestRNNoisePipelineReset();
     }
     return DVA_InstallAudioUnitRenderMonitor();
 }
