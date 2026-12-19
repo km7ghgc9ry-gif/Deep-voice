@@ -870,12 +870,21 @@ static void DVA_ObserveRemoteIOSetProperty(AudioUnit unit,
         memcpy(&enabled, data, sizeof(enabled));
         atomic_store_explicit(&DVA_RemoteIOMixerUnit, 0, memory_order_release);
         if (enabled != 0) {
+            /* A newly enabled input must be paired with a fresh stream-format
+             * observation for this same unit; never reuse a stale format.
+             */
+            atomic_store_explicit(&DVA_RemoteIOStreamFormatUnit, 0,
+                                  memory_order_release);
             atomic_store_explicit(&DVA_RemoteIOInputEnabledUnit,
                                   address, memory_order_release);
         } else {
             uintptr_t expected = address;
             atomic_compare_exchange_strong_explicit(
                 &DVA_RemoteIOInputEnabledUnit, &expected, 0,
+                memory_order_acq_rel, memory_order_acquire);
+            expected = address;
+            atomic_compare_exchange_strong_explicit(
+                &DVA_RemoteIOStreamFormatUnit, &expected, 0,
                 memory_order_acq_rel, memory_order_acquire);
         }
         DVA_PublishRemoteIOMixerIfValidated(unit);
