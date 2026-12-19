@@ -6,34 +6,34 @@
 
 int main(void) {
     if (DVA_CAPTURE_VOICE_PROCESSING_INPUT_ELEMENT != 1u) {
-        fprintf(stderr, "Microphone input element must remain bus 1.\n");
+        fprintf(stderr, "VoiceProcessingIO microphone input element must remain bus 1.\n");
         return 9;
     }
 
-    // VoiceProcessingIO is accepted only when Apple's voice processing is active.
+    // Only the positively verified, active VoiceProcessingIO uplink is mutable.
     if (!DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1)) return 1;
+
+    // Fail closed if Apple's processing state or mic input is not confirmed.
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 0)) return 2;
-
-    // RemoteIO is accepted only as the microphone input path. It does not claim
-    // VoiceProcessingIO/AEC is active, so voiceProcessingActive may be false.
-    if (!DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
-            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 0)) return 3;
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
-            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 0, 0)) return 4;
-    if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
-            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 0, 1, 0)) return 5;
+            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 0, 1)) return 3;
 
+    // RemoteIO is always pass-through, even with a verified bus-1 microphone.
+    if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 0)) return 4;
+    if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 1)) return 5;
+
+    // Wrong buses, non-output components and unknown subtypes are rejected.
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 0, 1, 1)) return 6;
-    if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
-            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 0, 1)) return 7;
     if (DVA_CaptureRouteIsEligible(TEST_GENERATOR_COMPONENT_TYPE,
-            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1)) return 8;
+            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1)) return 7;
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
-            TEST_GENERIC_OUTPUT_SUBTYPE, 1, 1, 1)) return 10;
+            TEST_GENERIC_OUTPUT_SUBTYPE, 1, 1, 1)) return 8;
 
-    puts("PASS: accepts verified RemoteIO mic input and active VoiceProcessingIO only.");
+    puts("PASS: only active VoiceProcessingIO microphone input is eligible; RemoteIO is pass-through.");
     return 0;
 }
