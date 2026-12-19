@@ -179,6 +179,8 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
     uintptr_t configuredUnit =
         atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
     if (configuredUnit == 0 || configuredUnit != (uintptr_t)unit) return;
+    if (atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_acquire) !=
+        DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) return;
 
     const uint32_t formatID =
         atomic_load_explicit(&DVA_StreamFormatID, memory_order_relaxed);
@@ -587,8 +589,9 @@ static BOOL DVA_GetSupportedIOUnitSubtype(AudioUnit unit, uint32_t *subtypeOut) 
     }
     if (description.componentSubType == DVA_CAPTURE_SUBTYPE_REMOTE_IO) {
         atomic_fetch_add_explicit(&DVA_RemoteIOConfigEvents, 1, memory_order_relaxed);
-        if (subtypeOut) *subtypeOut = description.componentSubType;
-        return YES;
+        // RemoteIO does not prove that an acoustic echo canceller is active.
+        // Keep observing/counting it, but never make it eligible for DSP.
+        return NO;
     }
     if (description.componentSubType != DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
         atomic_fetch_add_explicit(&DVA_OtherIOConfigEvents, 1, memory_order_relaxed);
@@ -1695,6 +1698,13 @@ static NSString *DVA_BuildReport(void) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     AVAudioSessionRouteDescription *route = session.currentRoute;
 
+    NSString *echoCancelledInput = @"غير متاح في SDK";
+    if (@available(iOS 18.2, *)) {
+        echoCancelledInput = [NSString stringWithFormat:@"متاح=%@ | مفعّل=%@",
+            session.isEchoCancelledInputAvailable ? @"نعم" : @"لا",
+            session.isEchoCancelledInputEnabled ? @"نعم" : @"لا"];
+    }
+
     NSString *permission = @"unknown";
     switch (session.recordPermission) {
         case AVAudioSessionRecordPermissionGranted: permission = @"مسموح"; break;
@@ -1719,6 +1729,7 @@ static NSString *DVA_BuildReport(void) {
          "إذن الميكروفون: %@\n"
          "فئة الصوت: %@\n"
          "وضع الصوت: %@\n"
+         "إلغاء الصدى المدمج (قراءة فقط): %@\n"
          "مدخل الصوت: %@\n"
          "مخرج الصوت: %@\n"
          "المداخل المتاحة: %@\n"
@@ -1734,6 +1745,7 @@ static NSString *DVA_BuildReport(void) {
         permission,
         DVA_SafeString(session.category),
         DVA_SafeString(session.mode),
+        echoCancelledInput,
         DVA_PortList(route.inputs),
         DVA_PortList(route.outputs),
         DVA_PortList(session.availableInputs),
@@ -1781,10 +1793,31 @@ static UIWindow *DVA_KeyWindow(void) {
 }
 
 static void DVA_UpdateMixerButton(void) {
-    if(!DVAMixerEnableButton)return;
-    const int on=atomic_load_explicit(&DVA_MixerEnabled,memory_order_relaxed);
-    [DVAMixerEnableButton setTitle:(on?@"المكسر يعمل ✓":@"تشغيل المكسر") forState:UIControlStateNormal];
-    [DVAMixerEnableButton setTitleColor:(on?UIColor.systemGreenColor:UIColor.systemYellowColor) forState:UIControlStateNormal];
+    if (!DVAMixerEnableButton) return;
+    const int on = atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
+    const uintptr_t unit = atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
+    const uint32_t subtype = atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_relaxed);
+    const uint64_t callbacks = atomic_load_explicit(&DVA_MixerProcessedBuffers, memory_order_relaxed);
+    const uint64_t remoteEvents = atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
+    const uint64_t vpioEvents = atomic_load_explicit(&DVA_VoiceProcessingIOConfigEvents, memory_order_relaxed);
+
+    NSString *title = @"تشغيل المكسر";
+    UIColor *color = UIColor.systemYellowColor;
+    if (on) {
+        if (unit && subtype == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO && callbacks > 0) {
+            title = @"المكسر يعالج ✓";
+            color = UIColor.systemGreenColor;
+        } else if (!unit && remoteEvents > 0 && vpioEvents == 0) {
+            title = @"محجوب: RemoteIO بلا AEC";
+            color = UIColor.systemOrangeColor;
+        } else if (unit && subtype == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
+            title = @"VPIO: بانتظار عينات";
+        } else {
+            title = @"مفعّل: بانتظار VPIO";
+        }
+    }
+    [DVAMixerEnableButton setTitle:title forState:UIControlStateNormal];
+    [DVAMixerEnableButton setTitleColor:color forState:UIControlStateNormal];
 }
 static void DVA_Update(void) {
     if (!DVAInfoLabel || !DVARootPanel || DVARootPanel.hidden || DVAMinimized) return;
@@ -1817,30 +1850,26 @@ static void DVA_Update(void) {
         const int bypassState =
             atomic_load_explicit(&DVA_NativeBypassState, memory_order_relaxed);
         if (vpioEvents == 0 && remoteEvents > 0) {
-            DVAInfoLabel.text = @"RemoteIO مرصودة؛ بانتظار توثيق دخل المايك من نفس الوحدة";
+            DVAInfoLabel.text = @"RemoteIO مرصودة؛ حُجبت المؤثرات لأن إلغاء الصدى غير مثبت. استخدم سماعة أو مسار VoiceProcessingIO.";
         } else if (vpioEvents == 0) {
-            DVAInfoLabel.text = @"المراقبة مفعلة؛ بانتظار إنشاء وحدة VoiceProcessingIO";
+            DVAInfoLabel.text = @"المراقبة مفعلة؛ بانتظار وحدة VoiceProcessingIO";
         } else if (bypassState != 0) {
-            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة لكن حالة معالجة Apple غير مؤكدة";
+            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة لكن معالجة Apple غير نشطة؛ المؤثرات محجوبة";
         } else {
-            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة؛ بانتظار اكتمال تعريف مدخل المايك";
+            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة؛ بانتظار تهيئة مدخل المايك";
         }
     } else {
         const uint32_t activeSubtype =
             atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_relaxed);
-        if (activeSubtype == DVA_CAPTURE_SUBTYPE_REMOTE_IO) {
-            DVAInfoLabel.text = [NSString stringWithFormat:
-                @"RemoteIO: دخل المايك موثق، إلغاء الصدى غير مضمون | مكسر %@ | %llu",
-                mixerEnabled ? @"مفعّل" : @"متوقف",
-                (unsigned long long)atomic_load_explicit(&DVA_MixerProcessedBuffers,memory_order_relaxed)];
-        } else {
-            DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@ | طبقة %@ | مكسر %@ | %llu | %dms",
-                                 autoClean ? @"تعمل" : @"متوقفة",
-                                 enabled ? @"يعمل" : @"متوقف",
-                                 mixerEnabled ? @"يعمل" : @"متوقف",
-                                 (unsigned long long)processed,
-                                 latencyMs];
-        }
+        const uint64_t mixerCallbacks =
+            atomic_load_explicit(&DVA_MixerProcessedBuffers, memory_order_relaxed);
+        DVAInfoLabel.text = [NSString stringWithFormat:
+            @"VPIO نشطة | تنقية %@ | طبقة %@ | المكسر %@ | %llu | %dms",
+            autoClean ? @"تعمل" : @"متوقفة",
+            enabled ? @"يعمل" : @"متوقف",
+            (!mixerEnabled ? @"متوقف" : (mixerCallbacks > 0 ? @"يعالج" : @"بانتظار عينات")),
+            (unsigned long long)processed,
+            latencyMs];
     }
 }
 
@@ -1887,7 +1916,7 @@ static void DVA_ApplySliderValues(float pitch,
                                   float output,
                                   float compressor,
                                   float gate) {
-    pitch = DVA_ClampSlider(pitch, -3.0f, 2.0f);
+    pitch = DVA_ClampSlider(pitch, -1.5f, 1.0f);
     mix = DVA_ClampSlider(mix, 0.0f, 100.0f);
     warmth = DVA_ClampSlider(warmth, 0.0f, 100.0f);
     output = DVA_ClampSlider(output, 50.0f, 150.0f);
@@ -1967,7 +1996,7 @@ static UISlider *DVA_CreateMixerSliderRow(UIScrollView *scroll,NSUInteger i,NSSt
  [scroll addSubview:slider];DVAMixerSliders[i]=slider;return slider;
 }
 static void DVA_ApplyMixerValues(float ip,float bdb,float mdb,float tdb,float comp,float gate,float op,float ldb){
- ip=DVA_ClampSlider(ip,50,200);bdb=DVA_ClampSlider(bdb,-6,6);mdb=DVA_ClampSlider(mdb,-6,6);tdb=DVA_ClampSlider(tdb,-6,6);
+ ip=DVA_ClampSlider(ip,50,125);bdb=DVA_ClampSlider(bdb,-3,3);mdb=DVA_ClampSlider(mdb,-3,3);tdb=DVA_ClampSlider(tdb,-3,3);
  comp=DVA_ClampSlider(comp,0,100);gate=DVA_ClampSlider(gate,0,100);op=DVA_ClampSlider(op,50,200);ldb=DVA_ClampSlider(ldb,-12,-1);
  const double in=ip/100.0,b=pow(10,(double)bdb/20.0),m=pow(10,(double)mdb/20.0),t=pow(10,(double)tdb/20.0),out=op/100.0,lim=pow(10,(double)ldb/20.0);
  atomic_store_explicit(&DVA_MixerInputGainX1000,(uint32_t)lrint(in*1000),memory_order_release);
@@ -1991,17 +2020,33 @@ static void DVA_ApplyMixerValues(float ip,float bdb,float mdb,float tdb,float co
  [d setFloat:comp forKey:@"DVA.Mixer.Compressor"];[d setFloat:gate forKey:@"DVA.Mixer.Gate"];
  [d setFloat:op forKey:@"DVA.Mixer.Output"];[d setFloat:ldb forKey:@"DVA.Mixer.LimiterDB"];
 }
-static void DVA_LoadMixerSettings(void){
- NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
- float ip=[d objectForKey:@"DVA.Mixer.InputGain"]?[d floatForKey:@"DVA.Mixer.InputGain"]:100;
- float b=[d objectForKey:@"DVA.Mixer.BassDB"]?[d floatForKey:@"DVA.Mixer.BassDB"]:0;
- float m=[d objectForKey:@"DVA.Mixer.MidDB"]?[d floatForKey:@"DVA.Mixer.MidDB"]:0;
- float t=[d objectForKey:@"DVA.Mixer.TrebleDB"]?[d floatForKey:@"DVA.Mixer.TrebleDB"]:0;
- float c=[d objectForKey:@"DVA.Mixer.Compressor"]?[d floatForKey:@"DVA.Mixer.Compressor"]:0;
- float g=[d objectForKey:@"DVA.Mixer.Gate"]?[d floatForKey:@"DVA.Mixer.Gate"]:0;
- float o=[d objectForKey:@"DVA.Mixer.Output"]?[d floatForKey:@"DVA.Mixer.Output"]:100;
- float l=[d objectForKey:@"DVA.Mixer.LimiterDB"]?[d floatForKey:@"DVA.Mixer.LimiterDB"]:-1;
- DVA_ApplyMixerValues(ip,b,m,t,c,g,o,l);atomic_store_explicit(&DVA_MixerEnabled,0,memory_order_release);
+static void DVA_LoadMixerSettings(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    float ip = [d objectForKey:@"DVA.Mixer.InputGain"] ? [d floatForKey:@"DVA.Mixer.InputGain"] : 100.0f;
+    float b = [d objectForKey:@"DVA.Mixer.BassDB"] ? [d floatForKey:@"DVA.Mixer.BassDB"] : 0.0f;
+    float m = [d objectForKey:@"DVA.Mixer.MidDB"] ? [d floatForKey:@"DVA.Mixer.MidDB"] : 0.0f;
+    float t = [d objectForKey:@"DVA.Mixer.TrebleDB"] ? [d floatForKey:@"DVA.Mixer.TrebleDB"] : 0.0f;
+    float c = [d objectForKey:@"DVA.Mixer.Compressor"] ? [d floatForKey:@"DVA.Mixer.Compressor"] : 0.0f;
+    float g = [d objectForKey:@"DVA.Mixer.Gate"] ? [d floatForKey:@"DVA.Mixer.Gate"] : 0.0f;
+    float o = [d objectForKey:@"DVA.Mixer.Output"] ? [d floatForKey:@"DVA.Mixer.Output"] : 100.0f;
+    float l = [d objectForKey:@"DVA.Mixer.LimiterDB"] ? [d floatForKey:@"DVA.Mixer.LimiterDB"] : -1.0f;
+
+    if ([d integerForKey:@"DVA.Mixer.ProfileVersion"] < 1) {
+        [d setFloat:ip forKey:@"DVA.Mixer.Legacy.InputGain"];
+        [d setFloat:b forKey:@"DVA.Mixer.Legacy.BassDB"];
+        [d setFloat:m forKey:@"DVA.Mixer.Legacy.MidDB"];
+        [d setFloat:t forKey:@"DVA.Mixer.Legacy.TrebleDB"];
+        [d setFloat:c forKey:@"DVA.Mixer.Legacy.Compressor"];
+        [d setFloat:g forKey:@"DVA.Mixer.Legacy.Gate"];
+        [d setFloat:o forKey:@"DVA.Mixer.Legacy.Output"];
+        [d setFloat:l forKey:@"DVA.Mixer.Legacy.LimiterDB"];
+        ip = 100.0f; b = 0.0f; m = 0.0f; t = 0.0f;
+        c = 0.0f; g = 0.0f; o = 100.0f; l = -1.0f;
+        [d setInteger:1 forKey:@"DVA.Mixer.ProfileVersion"];
+    }
+
+    DVA_ApplyMixerValues(ip, b, m, t, c, g, o, l);
+    atomic_store_explicit(&DVA_MixerEnabled, 0, memory_order_release);
 }
 static void DVA_LoadControlSettings(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -2214,12 +2259,12 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
         case 0: // Moderate pitch shift.
             atomic_store_explicit(&DVA_DeepVoiceEnabled, 1, memory_order_relaxed);
             [defaults setBool:YES forKey:@"DVA.DeepVoice.Enabled"];
-            DVA_ApplySliderValues(-2.0f, 90.0f, 0.0f, 100.0f, 0.0f, 0.0f);
+            DVA_ApplySliderValues(-1.0f, 80.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 1: // Subtle pitch shift.
             atomic_store_explicit(&DVA_DeepVoiceEnabled, 1, memory_order_relaxed);
             [defaults setBool:YES forKey:@"DVA.DeepVoice.Enabled"];
-            DVA_ApplySliderValues(-1.25f, 80.0f, 0.0f, 100.0f, 0.0f, 0.0f);
+            DVA_ApplySliderValues(-0.5f, 70.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 2: // Natural safe passthrough.
             atomic_store_explicit(&DVA_DeepVoiceEnabled, 0, memory_order_relaxed);
@@ -2231,7 +2276,7 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
         case 3: // Stronger pitch shift, still within the guarded range.
             atomic_store_explicit(&DVA_DeepVoiceEnabled, 1, memory_order_relaxed);
             [defaults setBool:YES forKey:@"DVA.DeepVoice.Enabled"];
-            DVA_ApplySliderValues(-3.0f, 100.0f, 0.0f, 100.0f, 0.0f, 0.0f);
+            DVA_ApplySliderValues(-1.5f, 85.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 4: { // Restore a saved profile, but only after safe initialization.
             NSString *prefix = [defaults objectForKey:@"DVA.LegacyV7.Pitch"]
@@ -2456,10 +2501,10 @@ static void DVA_ShowPanel(void) {
     UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(8,54,mixer.bounds.size.width-16,25)];
     note.text=@"Input • EQ • Compressor • Gate • Limiter ناعم | بلا صدى";note.textColor=[UIColor colorWithWhite:.78 alpha:1];
     note.font=[UIFont systemFontOfSize:8.5];note.textAlignment=NSTextAlignmentRight;note.adjustsFontSizeToFitWidth=YES;note.minimumScaleFactor=.75;[mixer addSubview:note];
-    DVA_CreateMixerSliderRow(mixer,0,@"تضخيم المايك (Input Gain)",50,200,100,82);
-    DVA_CreateMixerSliderRow(mixer,1,@"الجهير Bass",-6,6,0,126);
-    DVA_CreateMixerSliderRow(mixer,2,@"الوسط Mid",-6,6,0,170);
-    DVA_CreateMixerSliderRow(mixer,3,@"الحدة Treble",-6,6,0,214);
+    DVA_CreateMixerSliderRow(mixer,0,@"تضخيم المايك (Input Gain)",50,125,100,82);
+    DVA_CreateMixerSliderRow(mixer,1,@"الجهير Bass",-3,3,0,126);
+    DVA_CreateMixerSliderRow(mixer,2,@"الوسط Mid",-3,3,0,170);
+    DVA_CreateMixerSliderRow(mixer,3,@"الحدة Treble",-3,3,0,214);
     DVA_CreateMixerSliderRow(mixer,4,@"ضغط الصوت Compressor",0,100,0,258);
     DVA_CreateMixerSliderRow(mixer,5,@"بوابة الضوضاء Gate",0,100,0,302);
     DVA_CreateMixerSliderRow(mixer,6,@"مستوى الخرج Output",50,200,100,346);
@@ -2533,7 +2578,7 @@ static void DVA_ShowPanel(void) {
         DVAPresetButtons[i] = preset;
     }
 
-    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -3.0f, 2.0f, 0.0f, 62.0);
+    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -1.5f, 1.0f, 0.0f, 62.0);
     DVA_CreateSliderRow(controls, 1, @"قوة خفض الطبقة", 0.0f, 100.0f, 0.0f, 106.0);
     DVA_CreateSliderRow(controls, 2, @"دفء الصوت", 0.0f, 100.0f, 0.0f, 150.0);
     DVA_CreateSliderRow(controls, 3, @"مستوى الصوت", 50.0f, 150.0f, 100.0f, 194.0);
