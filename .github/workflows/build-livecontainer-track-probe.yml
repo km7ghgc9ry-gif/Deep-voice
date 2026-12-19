@@ -292,7 +292,12 @@ jobs:
           counted. Diagnostics expose partial callbacks, pending samples, queue
           overflow/underflow and the expected latency. CI tests irregular callback
           sizes and sample-for-sample alignment using a delayed frame processor.
-          Test with pitch shift and mixer off first. No local AGC is added.
+          Render errors, concurrent bypasses, route changes and unsupported
+          layouts immediately disable cleanup. RNNoise model state is reinitialized
+          only on the control thread after acquiring the render guard; cleanup stays
+          off until the user explicitly enables it again. Failed initialization stays
+          fail-closed and is reported. No local AGC is added.
+          Test with pitch shift and mixer off first.
 
           MIXER CONTROLS
           The dedicated Mixer tab includes microphone input gain, 3-band Bass/Mid/Treble EQ,
