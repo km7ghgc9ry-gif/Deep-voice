@@ -619,6 +619,15 @@ static void DVA_PublishCaptureUnitIfValidated(AudioUnit unit, uint32_t subtype) 
     if (enabledUnit == address && formatUnit == address &&
         DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             subtype, 1, 1, voiceProcessingActive)) {
+        const uintptr_t currentUnit =
+            atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
+        if (currentUnit != address) {
+            atomic_store_explicit(&DVA_CaptureUnit, 0, memory_order_release);
+            atomic_store_explicit(&DVA_MixerProcessedBuffers, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerProcessedFrames, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerLimitedSamples, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerUnsupportedFormatBuffers, 0, memory_order_relaxed);
+        }
         atomic_store_explicit(&DVA_CaptureUnitSubtype, subtype, memory_order_relaxed);
         atomic_store_explicit(&DVA_CaptureUnit, address, memory_order_release);
         atomic_fetch_add_explicit(&DVA_CaptureUnitValidationCount, 1,
@@ -1823,7 +1832,6 @@ static void DVA_Update(void) {
     if (!DVAInfoLabel || !DVARootPanel || DVARootPanel.hidden || DVAMinimized) return;
     int enabled = atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
     int autoClean = atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
-    int mixerEnabled = atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
     DVA_UpdateMixerButton();
     if (DVA_PitchEngineIsTripped() && enabled) {
         enabled = 0;
@@ -1859,8 +1867,6 @@ static void DVA_Update(void) {
             DVAInfoLabel.text = @"VoiceProcessingIO مرصودة؛ بانتظار تهيئة مدخل المايك";
         }
     } else {
-        const uint32_t activeSubtype =
-            atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_relaxed);
         const uint64_t mixerCallbacks =
             atomic_load_explicit(&DVA_MixerProcessedBuffers, memory_order_relaxed);
         DVAInfoLabel.text = [NSString stringWithFormat:
@@ -2304,20 +2310,14 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
             DVA_ApplySliderValues(-1.5f, 85.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 4: { // Restore a saved profile, but only after safe initialization.
-            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV8.Pitch"]
-                ? @"DVA.LegacyV8."
-                : ([defaults objectForKey:@"DVA.LegacyV7.Pitch"]
-                    ? @"DVA.LegacyV7."
-                    : ([defaults objectForKey:@"DVA.LegacyV6.Pitch"]
-                    ? @"DVA.LegacyV6."
-                : ([defaults objectForKey:@"DVA.LegacyV5.Pitch"]
-                    ? @"DVA.LegacyV5."
-                    : ([defaults objectForKey:@"DVA.LegacyV4.Pitch"]
-                    ? @"DVA.LegacyV4."
-                    : ([defaults objectForKey:@"DVA.LegacyV3.Pitch"]
-                        ? @"DVA.LegacyV3."
-                        : ([defaults objectForKey:@"DVA.LegacyV2.Pitch"]
-                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1."))))));
+            NSString *prefix = @"DVA.LegacyV1.";
+            if ([defaults objectForKey:@"DVA.LegacyV2.Pitch"]) prefix = @"DVA.LegacyV2.";
+            if ([defaults objectForKey:@"DVA.LegacyV3.Pitch"]) prefix = @"DVA.LegacyV3.";
+            if ([defaults objectForKey:@"DVA.LegacyV4.Pitch"]) prefix = @"DVA.LegacyV4.";
+            if ([defaults objectForKey:@"DVA.LegacyV5.Pitch"]) prefix = @"DVA.LegacyV5.";
+            if ([defaults objectForKey:@"DVA.LegacyV6.Pitch"]) prefix = @"DVA.LegacyV6.";
+            if ([defaults objectForKey:@"DVA.LegacyV7.Pitch"]) prefix = @"DVA.LegacyV7.";
+            if ([defaults objectForKey:@"DVA.LegacyV8.Pitch"]) prefix = @"DVA.LegacyV8.";
             NSString *pitchKey = [prefix stringByAppendingString:@"Pitch"];
             if (![defaults objectForKey:pitchKey]) return NO;
             BOOL oldDeep = [defaults boolForKey:[prefix stringByAppendingString:@"DeepVoice.Enabled"]];
