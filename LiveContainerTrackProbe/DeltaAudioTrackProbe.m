@@ -988,7 +988,8 @@ static OSStatus DVA_MonitoredAudioUnitRender(
     // unexpectedly invokes two capture callbacks concurrently.
     if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy, memory_order_acquire)) {
         atomic_fetch_add_explicit(&DVA_DSPConcurrentBypasses, 1, memory_order_relaxed);
-        if (autoClean) {
+        if (autoClean &&
+            atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_acquire)) {
             DVA_RequestRNNoiseRecovery();
         }
         return status;
@@ -1053,8 +1054,8 @@ static BOOL DVA_EnsureRNNoiseReady(void) {
     return ready;
 }
 
-// Called only by a user action on the main/control thread, while the microphone
-// is closed. It prepares memory and installs hooks before capture starts.
+// Called by a user action on the control thread. Any model reset takes the
+// same nonblocking render guard as the audio callback before touching state.
 static BOOL DVA_PrepareAudioEffect(BOOL needsPitch, BOOL needsCleanup) {
     if (needsPitch && !DVA_EnsurePitchEngineReady()) return NO;
     if (needsCleanup) {
@@ -1226,6 +1227,12 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         atomic_load_explicit(&DVA_RNNoiseUnsupportedFormatBuffers, memory_order_relaxed);
     uint32_t rnnoisePendingSamples =
         atomic_load_explicit(&DVA_RNNoisePendingSamples, memory_order_relaxed);
+    uint64_t rnnoiseRecoveryEvents =
+        atomic_load_explicit(&DVA_RNNoiseRecoveryEvents, memory_order_relaxed);
+    int rnnoiseRecoveryRequired =
+        atomic_load_explicit(&DVA_RNNoiseRecoveryRequired, memory_order_relaxed);
+    int rnnoiseRecoveryAttempted =
+        atomic_load_explicit(&DVA_RNNoiseRecoveryAttempted, memory_order_relaxed);
 
     return [NSString stringWithFormat:
         @"مراقبة قراءة الصوت: %@ | إعداد الصوت: %@ | نتيجة الربط=%d\n"
@@ -1249,6 +1256,7 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
          "الحماية: تجاوز السقف=%llu، إطارات خفض الضجيج=%llu\n"
          "مزج Dry/Wet: غير مطبق؛ خرج تغيير الطبقة متأخر، لذلك مزجه بالصوت الآني قد يصنع صدى/تمشيط.\n"
          "التنقية: %@ | RNNoise: %@ | إطارات RNNoise: %llu | callbacks جزئية مجمعة: %llu | عينات معلقة: %u | latency=20ms | تجاوزات FIFO=%llu/%llu | تجاوز معدل/صيغة=%llu\n"
+         "استعادة RNNoise: مرات=%llu | مطلوبة=%@ | محاولة=%@\n"
          "وحدة VoiceProcessingIO: %@ | AGC النظام: %@ | تجاوز المعالجة: %@ | قراءة Bypass=%d | قراءة AGC=%d | نتيجة ضبط AGC=%d\n"
          "RNNoise يجمّع callbacks المتغيرة إلى إطارات 480 عينة؛ التأخير الكلي المتوقع 20ms.",
         renderInstalled ? @"installed" : @"not installed",
@@ -1318,6 +1326,9 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         (unsigned long long)rnnoiseQueueOverflows,
         (unsigned long long)rnnoiseQueueUnderflows,
         (unsigned long long)(rnnoiseSkipped + rnnoiseUnsupportedFormats),
+        (unsigned long long)rnnoiseRecoveryEvents,
+        rnnoiseRecoveryRequired ? @"نعم" : @"لا",
+        rnnoiseRecoveryAttempted ? @"نعم" : @"لا",
         vpioDetected ? @"نعم" : (nativeAGC == -2 ? @"لا" : @"غير معروف"),
         nativeAGC == 1 ? @"يعمل" : (nativeAGC == 0 ? @"متوقف" : @"غير معروف"),
         nativeBypass == 1 ? @"نعم" : (nativeBypass == 0 ? @"لا" : @"غير معروف"),
