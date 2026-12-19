@@ -10,6 +10,7 @@
 #include "VoicePitchEngine.h"
 #include "CaptureRouteGuard.h"
 #include "VoiceMixerDSP.h"
+#include "RNNoiseStreamAdapter.h"
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -156,10 +157,77 @@ static _Atomic(uint64_t) DVA_RNNoiseFrames = 0;
 static _Atomic(uint64_t) DVA_RNNoiseSkippedBuffers = 0;
 static float DVA_RNNoiseInput[DVA_RNNOISE_FRAME_SIZE];
 static float DVA_RNNoiseOutput[DVA_RNNOISE_FRAME_SIZE];
+static int16_t DVA_RNNoisePreviousInput[DVA_RNNOISE_FRAME_SIZE];
+static float DVA_RNNoisePreviousVAD = 0.0f;
+static int DVA_RNNoiseHasPreviousFrame = 0;
+static DVA_RNNoiseStream DVA_RNNoiseStreamState = {0};
+static uintptr_t DVA_RNNoiseStreamUnit = 0;
+static _Atomic(uint64_t) DVA_RNNoisePartialCallbacks = 0;
+static _Atomic(uint64_t) DVA_RNNoiseQueueOverflows = 0;
+static _Atomic(uint64_t) DVA_RNNoiseQueueUnderflows = 0;
+static _Atomic(uint64_t) DVA_RNNoiseUnsupportedFormatBuffers = 0;
+static _Atomic(uint32_t) DVA_RNNoisePendingSamples = 0;
 static atomic_flag DVA_DSPRenderBusy = ATOMIC_FLAG_INIT;
 static _Atomic(uint64_t) DVA_DSPConcurrentBypasses = 0;
 static _Atomic(uint32_t) DVA_DiagnosticsSampleCounter = 0;
 static _Atomic(int) DVA_HookInstallState = 0; // 0=not installed, 1=installing, 2=ready, -1=failed
+
+/*
+ * Called only on the control thread while the Roblox microphone is closed.
+ * RNNoise state initialization is deliberately kept out of AudioUnitRender.
+ */
+static void DVA_ResetRNNoisePipeline(void) {
+    DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
+    memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
+    DVA_RNNoisePreviousVAD = 0.0f;
+    DVA_RNNoiseHasPreviousFrame = 0;
+    DVA_RNNoiseStreamUnit = 0;
+    atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
+}
+
+static int DVA_RNNoiseProcessStreamFrame(void *context,
+                                         const int16_t *inputFrame,
+                                         int16_t *outputFrame) {
+    DenoiseState *state = (DenoiseState *)context;
+    if (!state || !inputFrame || !outputFrame) return 0;
+
+    for (UInt32 i = 0; i < DVA_RNNOISE_FRAME_SIZE; ++i) {
+        DVA_RNNoiseInput[i] = (float)inputFrame[i];
+    }
+
+    float vadProbability = rnnoise_process_frame(
+        state, DVA_RNNoiseOutput, DVA_RNNoiseInput);
+    if (!isfinite(vadProbability)) vadProbability = 0.0f;
+    if (vadProbability < 0.0f) vadProbability = 0.0f;
+    if (vadProbability > 1.0f) vadProbability = 1.0f;
+
+    /*
+     * RNNoise's synthesis output corresponds to the previous 480-sample
+     * frame. Blend against that matching dry frame, not the current input.
+     * The first RNNoise output is its startup frame and is intentionally zero.
+     */
+    if (!DVA_RNNoiseHasPreviousFrame) {
+        memset(outputFrame, 0, DVA_RNNOISE_FRAME_SIZE * sizeof(int16_t));
+    } else {
+        const float denoiseMix =
+            0.38f + (1.0f - DVA_RNNoisePreviousVAD) * 0.12f;
+        for (UInt32 i = 0; i < DVA_RNNOISE_FRAME_SIZE; ++i) {
+            const double original = (double)DVA_RNNoisePreviousInput[i];
+            double denoised = (double)DVA_RNNoiseOutput[i];
+            if (!isfinite(denoised)) denoised = original;
+            double value = original + (denoised - original) * (double)denoiseMix;
+            if (value > 32767.0) value = 32767.0;
+            if (value < -32768.0) value = -32768.0;
+            outputFrame[i] = (int16_t)lrint(value);
+        }
+    }
+
+    memcpy(DVA_RNNoisePreviousInput, inputFrame,
+           DVA_RNNOISE_FRAME_SIZE * sizeof(int16_t));
+    DVA_RNNoisePreviousVAD = vadProbability;
+    DVA_RNNoiseHasPreviousFrame = 1;
+    return 1;
+}
 
 static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
                                    UInt32 outputBus,
@@ -243,6 +311,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
             }
         }
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
+        if (autoClean) atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
         return;
     }
 
@@ -265,38 +334,50 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         const int rnnoiseReady =
             atomic_load_explicit(&DVA_RNNoiseReady, memory_order_relaxed);
         const BOOL useRNNoise =
-            rnnoiseReady && streamSampleRate == 48000.0 &&
-            (numberFrames % DVA_RNNOISE_FRAME_SIZE) == 0;
+            rnnoiseReady && fabs(streamSampleRate - 48000.0) < 0.5;
 
         if (useRNNoise) {
-            for (UInt32 offset = 0; offset < numberFrames; offset += DVA_RNNOISE_FRAME_SIZE) {
-                for (UInt32 i = 0; i < DVA_RNNOISE_FRAME_SIZE; i++) {
-                    DVA_RNNoiseInput[i] = (float)samples[offset + i];
-                }
-
-                float vadProbability = rnnoise_process_frame(
-                    DVA_RNNoiseState, DVA_RNNoiseOutput, DVA_RNNoiseInput);
-                if (!isfinite(vadProbability)) vadProbability = 0.0f;
-                if (vadProbability < 0.0f) vadProbability = 0.0f;
-                if (vadProbability > 1.0f) vadProbability = 1.0f;
-
-                // A conservative blend avoids the metallic artifacts that can
-                // appear when the denoised signal dominates speech consonants.
-                const float denoiseMix = 0.38f + (1.0f - vadProbability) * 0.12f;
-                for (UInt32 i = 0; i < DVA_RNNOISE_FRAME_SIZE; i++) {
-                    const double original = (double)DVA_RNNoiseInput[i];
-                    const double denoised = (double)DVA_RNNoiseOutput[i];
-                    double value = original + (denoised - original) * (double)denoiseMix;
-                    if (value > 32767.0) value = 32767.0;
-                    if (value < -32768.0) value = -32768.0;
-                    samples[offset + i] = (int16_t)lrint(value);
-                }
-                atomic_fetch_add_explicit(&DVA_RNNoiseFrames, 1, memory_order_relaxed);
+            if (DVA_RNNoiseStreamUnit != (uintptr_t)unit) {
+                DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
+                memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
+                DVA_RNNoisePreviousVAD = 0.0f;
+                DVA_RNNoiseHasPreviousFrame = 0;
+                DVA_RNNoiseStreamUnit = (uintptr_t)unit;
             }
-        } else if (rnnoiseReady) {
-            atomic_fetch_add_explicit(&DVA_RNNoiseSkippedBuffers, 1, memory_order_relaxed);
+            if ((numberFrames % DVA_RNNOISE_FRAME_SIZE) != 0) {
+                atomic_fetch_add_explicit(&DVA_RNNoisePartialCallbacks, 1,
+                                          memory_order_relaxed);
+            }
+
+            const uint64_t oldOverflows = DVA_RNNoiseStreamState.queueOverflows;
+            const uint64_t oldUnderflows = DVA_RNNoiseStreamState.queueUnderflows;
+            const uint64_t completed = DVA_RNNoiseStreamProcess(
+                &DVA_RNNoiseStreamState, samples, numberFrames,
+                DVA_RNNoiseProcessStreamFrame, DVA_RNNoiseState);
+            if (completed) {
+                atomic_fetch_add_explicit(&DVA_RNNoiseFrames, completed,
+                                          memory_order_relaxed);
+            }
+            if (DVA_RNNoiseStreamState.queueOverflows > oldOverflows) {
+                atomic_fetch_add_explicit(&DVA_RNNoiseQueueOverflows,
+                    DVA_RNNoiseStreamState.queueOverflows - oldOverflows,
+                    memory_order_relaxed);
+            }
+            if (DVA_RNNoiseStreamState.queueUnderflows > oldUnderflows) {
+                atomic_fetch_add_explicit(&DVA_RNNoiseQueueUnderflows,
+                    DVA_RNNoiseStreamState.queueUnderflows - oldUnderflows,
+                    memory_order_relaxed);
+            }
+            atomic_store_explicit(&DVA_RNNoisePendingSamples,
+                                  DVA_RNNoiseStreamState.inputCount,
+                                  memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&DVA_RNNoiseSkippedBuffers, 1,
+                                      memory_order_relaxed);
         }
 
+        // With RNNoise enabled, the streaming processor supplies its own high-pass.
+        // Otherwise the lightweight 85 Hz IIR below is used.
         // These are fixed-size state variables; this path performs no allocation,
         // Objective-C messaging, file I/O or explicit locking in the render callback.
         if (DVA_CleanupAudioUnit != (uintptr_t)unit) {
@@ -873,7 +954,13 @@ static BOOL DVA_EnsureRNNoiseReady(void) {
 // is closed. It prepares memory and installs hooks before capture starts.
 static BOOL DVA_PrepareAudioEffect(BOOL needsPitch, BOOL needsCleanup) {
     if (needsPitch && !DVA_EnsurePitchEngineReady()) return NO;
-    if (needsCleanup && !DVA_EnsureRNNoiseReady()) return NO;
+    if (needsCleanup) {
+        const int alreadyReady =
+            atomic_load_explicit(&DVA_RNNoiseReady, memory_order_acquire);
+        if (!DVA_EnsureRNNoiseReady()) return NO;
+        if (alreadyReady && rnnoise_init(DVA_RNNoiseState, NULL) != 0) return NO;
+        DVA_ResetRNNoisePipeline();
+    }
     return DVA_InstallAudioUnitRenderMonitor();
 }
 
@@ -1027,6 +1114,16 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         atomic_load_explicit(&DVA_RNNoiseFrames, memory_order_relaxed);
     uint64_t rnnoiseSkipped =
         atomic_load_explicit(&DVA_RNNoiseSkippedBuffers, memory_order_relaxed);
+    uint64_t rnnoisePartialCallbacks =
+        atomic_load_explicit(&DVA_RNNoisePartialCallbacks, memory_order_relaxed);
+    uint64_t rnnoiseQueueOverflows =
+        atomic_load_explicit(&DVA_RNNoiseQueueOverflows, memory_order_relaxed);
+    uint64_t rnnoiseQueueUnderflows =
+        atomic_load_explicit(&DVA_RNNoiseQueueUnderflows, memory_order_relaxed);
+    uint64_t rnnoiseUnsupportedFormats =
+        atomic_load_explicit(&DVA_RNNoiseUnsupportedFormatBuffers, memory_order_relaxed);
+    uint32_t rnnoisePendingSamples =
+        atomic_load_explicit(&DVA_RNNoisePendingSamples, memory_order_relaxed);
 
     return [NSString stringWithFormat:
         @"مراقبة قراءة الصوت: %@ | إعداد الصوت: %@ | نتيجة الربط=%d\n"
@@ -1049,9 +1146,9 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
          "الإعدادات: نسبة الطبقة=%.3f، قوة خفض الطبقة=%.2f، الخرج=%.2f، الدفء=%.2f، الضغط=%.2f، خفض الضجيج=%.2f\n"
          "الحماية: تجاوز السقف=%llu، إطارات خفض الضجيج=%llu\n"
          "مزج Dry/Wet: غير مطبق؛ خرج تغيير الطبقة متأخر، لذلك مزجه بالصوت الآني قد يصنع صدى/تمشيط.\n"
-         "التنقية: %@ | RNNoise: %@ | إطارات RNNoise: %llu | دفعات متخطاة (حجم إطار غير مناسب): %llu\n"
+         "التنقية: %@ | RNNoise: %@ | إطارات RNNoise: %llu | callbacks جزئية مجمعة: %llu | عينات معلقة: %u | latency=20ms | تجاوزات FIFO=%llu/%llu | تجاوز معدل/صيغة=%llu\n"
          "وحدة VoiceProcessingIO: %@ | AGC النظام: %@ | تجاوز المعالجة: %@ | قراءة Bypass=%d | قراءة AGC=%d | نتيجة ضبط AGC=%d\n"
-         "تتم إزالة الضوضاء العصبية أثناء الكلام عند جاهزية RNNoise.",
+         "RNNoise يجمّع callbacks المتغيرة إلى إطارات 480 عينة؛ التأخير الكلي المتوقع 20ms.",
         renderInstalled ? @"installed" : @"not installed",
         setPropertyInstalled ? @"installed" : @"not installed",
         bindResult,
@@ -1114,7 +1211,11 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         autoClean ? @"تعمل" : @"متوقفة",
         rnnoiseReady ? @"جاهز" : @"غير متاح",
         (unsigned long long)rnnoiseFrames,
-        (unsigned long long)rnnoiseSkipped,
+        (unsigned long long)rnnoisePartialCallbacks,
+        rnnoisePendingSamples,
+        (unsigned long long)rnnoiseQueueOverflows,
+        (unsigned long long)rnnoiseQueueUnderflows,
+        (unsigned long long)(rnnoiseSkipped + rnnoiseUnsupportedFormats),
         vpioDetected ? @"نعم" : (nativeAGC == -2 ? @"لا" : @"غير معروف"),
         nativeAGC == 1 ? @"يعمل" : (nativeAGC == 0 ? @"متوقف" : @"غير معروف"),
         nativeBypass == 1 ? @"نعم" : (nativeBypass == 0 ? @"لا" : @"غير معروف"),
