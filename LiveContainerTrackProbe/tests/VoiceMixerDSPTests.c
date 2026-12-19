@@ -18,5 +18,14 @@ int main(void){
  int16_t c0[N],c1[N];for(uint32_t i=0;i<N;i++)c0[i]=c1[i]=22000;run(c0,N,1,1,1,1,0,0,1,.95);run(c1,N,1,1,1,1,1,0,1,.95);assert(rms(c1,N,N/2)<rms(c0,N,N/2)*.90);
  int16_t g[N];for(uint32_t i=0;i<N;i++)g[i]=50;run(g,N,1,1,1,1,0,1,1,.8913);assert(rms(g,N,N/2)<(50.0/32768)*.60);
  int16_t l[N];for(uint32_t i=0;i<N;i++)l[i]=30000;uint64_t count=run(l,N,2,1,1,1,0,0,1,.80);int peak=0;for(uint32_t i=0;i<N;i++){int v=abs((int)l[i]);if(v>peak)peak=v;}assert(count>0&&peak<32767);
- puts("PASS: unity, input gain, 3-band EQ, compressor, soft gate, soft peak limiter");return 0;
+ float f0[2048],fOriginal[2048];
+ for(uint32_t i=0;i<2048;i++)f0[i]=fOriginal[i]=(float)(0.08*sin(2*PI*440*(double)i/RATE));
+ DVA_MixerDSPState fs={0};DVA_MixerDSPReset(&fs);
+ DVA_MixerDSPProcessFloat32(f0,2048,RATE,1,1,1,1,0,0,1,.95,&fs);
+ for(uint32_t i=0;i<2048;i++)assert(fabsf(f0[i]-fOriginal[i])<0.00002f);
+ float fg[2048];for(uint32_t i=0;i<2048;i++)fg[i]=0.05f;
+ DVA_MixerDSPReset(&fs);
+ DVA_MixerDSPProcessFloat32(fg,2048,RATE,1.8,1,1,1,0,0,1,.95,&fs);
+ assert(fg[2047]>0.085f&&fg[2047]<0.095f);
+ puts("PASS: PCM16 + Float32 unity, input gain, 3-band EQ, compressor, soft gate, soft limiter");return 0;
 }
