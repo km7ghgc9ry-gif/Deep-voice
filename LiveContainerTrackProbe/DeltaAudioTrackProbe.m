@@ -172,17 +172,21 @@ static _Atomic(uint64_t) DVA_DSPConcurrentBypasses = 0;
 static _Atomic(uint32_t) DVA_DiagnosticsSampleCounter = 0;
 static _Atomic(int) DVA_HookInstallState = 0; // 0=not installed, 1=installing, 2=ready, -1=failed
 
-/*
- * Called only on the control thread while the Roblox microphone is closed.
- * RNNoise state initialization is deliberately kept out of AudioUnitRender.
- */
-static void DVA_ResetRNNoisePipeline(void) {
+static void DVA_ResetRNNoiseStreamState(void) {
     DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
     memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
     DVA_RNNoisePreviousVAD = 0.0f;
     DVA_RNNoiseHasPreviousFrame = 0;
     DVA_RNNoiseStreamUnit = 0;
     atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
+}
+
+/*
+ * Control-thread reset is called only while the Roblox microphone is closed.
+ * RNNoise model initialization is deliberately kept out of AudioUnitRender.
+ */
+static void DVA_ResetRNNoisePipeline(void) {
+    DVA_ResetRNNoiseStreamState();
 }
 
 static int DVA_RNNoiseProcessStreamFrame(void *context,
@@ -282,6 +286,11 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
     // Core Audio hosts may expose mono microphone PCM as packed SInt16 or
     // packed Float32. The mixer supports both without changing capture identity.
     if (!isPCM16Mono) {
+        if (autoClean) {
+            atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers, 1,
+                                      memory_order_relaxed);
+            DVA_ResetRNNoiseStreamState();
+        }
         if (mixerEnabled && isFloat32Mono &&
             ioData->mNumberBuffers == 1 && numberFrames > 0) {
             AudioBuffer *floatBuffer = &ioData->mBuffers[0];
@@ -317,13 +326,20 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
 
     if (ioData->mNumberBuffers != 1 || numberFrames == 0 || numberFrames > 4096) {
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
-        if (autoClean) atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
+        if (autoClean) {
+            atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
+            DVA_ResetRNNoiseStreamState();
+        }
         return;
     }
     AudioBuffer *buffer = &ioData->mBuffers[0];
     if (!buffer->mData || buffer->mNumberChannels != 1 ||
         (uint64_t)numberFrames * 2u != (uint64_t)buffer->mDataByteSize) {
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
+        if (autoClean) {
+            atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
+            DVA_ResetRNNoiseStreamState();
+        }
         return;
     }
 
@@ -339,10 +355,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
 
         if (useRNNoise) {
             if (DVA_RNNoiseStreamUnit != (uintptr_t)unit) {
-                DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
-                memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
-                DVA_RNNoisePreviousVAD = 0.0f;
-                DVA_RNNoiseHasPreviousFrame = 0;
+                DVA_ResetRNNoiseStreamState();
                 DVA_RNNoiseStreamUnit = (uintptr_t)unit;
             }
             if ((numberFrames % DVA_RNNOISE_FRAME_SIZE) != 0) {
@@ -374,12 +387,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
                                   memory_order_relaxed);
         } else {
             if (DVA_RNNoiseStreamUnit != 0) {
-                DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
-                memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
-                DVA_RNNoisePreviousVAD = 0.0f;
-                DVA_RNNoiseHasPreviousFrame = 0;
-                DVA_RNNoiseStreamUnit = 0;
-                atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
+                DVA_ResetRNNoiseStreamState();
             }
             atomic_fetch_add_explicit(&DVA_RNNoiseSkippedBuffers, 1,
                                       memory_order_relaxed);
