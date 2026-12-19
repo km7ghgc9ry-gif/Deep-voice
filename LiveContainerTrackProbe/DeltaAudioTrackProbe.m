@@ -2236,6 +2236,31 @@ static void DVA_LoadControlSettings(void) {
         [defaults setInteger:8 forKey:@"DVA.AudioProfile.Version"];
     }
 
+    if (profileVersion < 9) {
+        // Preserve the v8 settings, then start from natural, unprocessed speech.
+        [defaults setFloat:pitch forKey:@"DVA.LegacyV8.Pitch"];
+        [defaults setFloat:mix forKey:@"DVA.LegacyV8.Mix"];
+        [defaults setFloat:warmth forKey:@"DVA.LegacyV8.Warmth"];
+        [defaults setFloat:output forKey:@"DVA.LegacyV8.Output"];
+        [defaults setFloat:compressor forKey:@"DVA.LegacyV8.Compressor"];
+        [defaults setFloat:gate forKey:@"DVA.LegacyV8.Gate"];
+        [defaults setBool:enabled forKey:@"DVA.LegacyV8.DeepVoice.Enabled"];
+        [defaults setBool:autoClean forKey:@"DVA.LegacyV8.AutoClean.Enabled"];
+
+        enabled = NO;
+        autoClean = NO;
+        pitch = 0.0f;
+        mix = 0.0f;
+        warmth = 0.0f;
+        output = 100.0f;
+        compressor = 0.0f;
+        gate = 0.0f;
+        [defaults setBool:NO forKey:@"DVA.DeepVoice.Enabled"];
+        [defaults setBool:NO forKey:@"DVA.AutoClean.Enabled"];
+        [defaults setInteger:9 forKey:@"DVA.AudioProfile.Version"];
+        profileVersion = 9;
+    }
+
     // Never auto-reactivate an injected audio hook or DSP effect on a later launch.
     // Keep the last choices for diagnostics, but make every startup pass-through.
     [defaults setBool:enabled forKey:@"DVA.LastSession.DeepVoice.Enabled"];
@@ -2279,9 +2304,11 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
             DVA_ApplySliderValues(-1.5f, 85.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 4: { // Restore a saved profile, but only after safe initialization.
-            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV7.Pitch"]
-                ? @"DVA.LegacyV7."
-                : ([defaults objectForKey:@"DVA.LegacyV6.Pitch"]
+            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV8.Pitch"]
+                ? @"DVA.LegacyV8."
+                : ([defaults objectForKey:@"DVA.LegacyV7.Pitch"]
+                    ? @"DVA.LegacyV7."
+                    : ([defaults objectForKey:@"DVA.LegacyV6.Pitch"]
                     ? @"DVA.LegacyV6."
                 : ([defaults objectForKey:@"DVA.LegacyV5.Pitch"]
                     ? @"DVA.LegacyV5."
@@ -2290,7 +2317,7 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
                     : ([defaults objectForKey:@"DVA.LegacyV3.Pitch"]
                         ? @"DVA.LegacyV3."
                         : ([defaults objectForKey:@"DVA.LegacyV2.Pitch"]
-                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1.")))));
+                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1."))))));
             NSString *pitchKey = [prefix stringByAppendingString:@"Pitch"];
             if (![defaults objectForKey:pitchKey]) return NO;
             BOOL oldDeep = [defaults boolForKey:[prefix stringByAppendingString:@"DeepVoice.Enabled"]];
@@ -2596,7 +2623,8 @@ static void DVA_ShowPanel(void) {
     controls.hidden=DVACharactersTabSelected||DVAMixerTabSelected;
     mixer.hidden=!DVAMixerTabSelected;characters.hidden=!DVACharactersTabSelected;
 
-    BOOL legacyProfileAvailable = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
+    BOOL legacyProfileAvailable = [profileDefaults objectForKey:@"DVA.LegacyV8.Pitch"] != nil ||
+        [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV7.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV6.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV5.Pitch"] != nil ||
