@@ -3,9 +3,10 @@
 
 #include <AudioToolbox/AudioToolbox.h>
 
-// RemoteIO is eligible only after its exact unit is observed with microphone
-// input enabled and its mic stream format configured on bus 1. RemoteIO does
-// not itself prove that voice-specific echo cancellation is active.
+// Safety policy: injected DSP is allowed only on an Audio Unit whose
+// VoiceProcessingIO uplink has been positively observed as active. A verified
+// RemoteIO bus-1 capture is microphone input, but it does not establish AEC;
+// speaker audio can therefore be re-captured acoustically and must pass through.
 #define DVA_CAPTURE_COMPONENT_TYPE_OUTPUT ((UInt32)0x61756f75u)
 #define DVA_CAPTURE_SUBTYPE_REMOTE_IO ((UInt32)0x72696f63u)
 #define DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO ((UInt32)0x7670696fu)
@@ -17,18 +18,11 @@ static inline int DVA_CaptureRouteIsEligible(
     UInt32 renderBus,
     int microphoneInputEnabled,
     int voiceProcessingActive) {
-    const int correctComponent =
-        componentType == DVA_CAPTURE_COMPONENT_TYPE_OUTPUT;
-    const int verifiedRemoteIOMic =
-        componentSubType == DVA_CAPTURE_SUBTYPE_REMOTE_IO;
-    const int activeVoiceProcessingMic =
-        componentSubType == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO &&
-        voiceProcessingActive != 0;
-
-    return correctComponent &&
-           (verifiedRemoteIOMic || activeVoiceProcessingMic) &&
+    return componentType == DVA_CAPTURE_COMPONENT_TYPE_OUTPUT &&
+           componentSubType == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO &&
            renderBus == 1 &&
-           microphoneInputEnabled != 0;
+           microphoneInputEnabled != 0 &&
+           voiceProcessingActive != 0;
 }
 
 #endif
