@@ -72,7 +72,7 @@ int main() {
         return 2;
     }
 
-    DVA_PitchEngineSetSemitones(-3.0f);
+    DVA_PitchEngineSetSemitones(-1.5f);
     std::vector<int16_t> rendered(totalFrames);
 
     gAllocations.store(0, std::memory_order_relaxed);
@@ -140,8 +140,8 @@ int main() {
         if (magnitude > peak) peak = magnitude;
     }
     const double rms = std::sqrt(sumSquares / static_cast<double>(end - start));
-    if (measuredFrequency < 178.0 || measuredFrequency > 193.0) {
-        std::fprintf(stderr, "Pitch ratio test failed: measured %.2f Hz, expected near 185 Hz.\n",
+    if (measuredFrequency < 197.0 || measuredFrequency > 207.0) {
+        std::fprintf(stderr, "Pitch ratio test failed: measured %.2f Hz, expected near 202 Hz.\n",
                      measuredFrequency);
         return 5;
     }
