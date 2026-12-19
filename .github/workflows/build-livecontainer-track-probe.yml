@@ -1,4 +1,4 @@
-name: Build Deep Voice Capture Guard v9
+name: Build Deep Voice Natural Capture Guard v10
 
 on:
   push:
@@ -42,7 +42,7 @@ jobs:
             -o build-track/voice-pitch-tests
           ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-pitch-tests
 
-      - name: Test strict capture route predicate
+      - name: Test VPIO-only active voice-processing guard
         shell: bash
         run: |
           set -euo pipefail
@@ -174,22 +174,23 @@ jobs:
           mkdir -p package-track
           cp build-track/DeltaAudioTrackProbe.dylib package-track/
           mkdir -p dist
-          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-CaptureGuard-v9.dylib
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-NaturalCapture-v10.dylib
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
           cat > package-track/README.txt <<'EOF'
-          DEEP VOICE CAPTURE GUARD v9 (EXPERIMENTAL)
+          DEEP VOICE NATURAL CAPTURE GUARD v10 (EXPERIMENTAL)
 
           CAPTURE ROUTE GUARD (EXPERIMENTAL)
           The render hook always calls Apple's original AudioUnitRender exactly once.
           It only mutates bus 1 after validating the exact AudioUnit instance as
-          RemoteIO or VoiceProcessingIO, observing input EnableIO on Input scope,
-          element 1, enabled=1, and observing the mic stream format on Output
-          scope, element 1, for that same instance. Bus 0 and unknown units are
-          passed through untouched. The predicate is tested in native CI. If the
-          host app configures the audio unit before the hook is installed, this
-          guard intentionally fails closed and leaves DSP bypassed.
+          VoiceProcessingIO, observing input EnableIO on Input scope, element 1,
+          enabled=1, observing the mic stream format on Output scope, element 1,
+          and confirming kAUVoiceIOProperty_BypassVoiceProcessing reads 0 for
+          that same instance. RemoteIO, bus 0, bypassed voice processing, and
+          unknown units pass through untouched. The predicate is tested in
+          native CI. If the host app configures the audio unit before the hook
+          is installed, this guard intentionally fails closed and leaves DSP bypassed.
 
           DEFAULT MICROPHONE SAFETY
           Loading this tweak does not initialize the pitch engine, allocate RNNoise,
@@ -237,9 +238,10 @@ jobs:
           This tweak does not overwrite Roblox's AVAudioSession mode or replace its
           audio unit. AVAudioSessionModeVoiceChat alone does not guarantee AEC:
           Apple documents that voice-specific processing requires Voice Processing
-          I/O or AVAudioEngine voice processing. The report only inspects whether
+          I/O or AVAudioEngine voice processing. The report inspects whether
           VoiceProcessingIO is present and whether its bypass/AGC properties can
-          be read. It does not prove the AEC algorithm is active in every route.
+          be read. DSP is additionally blocked unless bypass is confirmed as 0.
+          This does not prove residual echo is eliminated in every Roblox route.
           WebRTC AEC also needs the synchronized far-end render reference; this
           tweak does not own that stream, so it does not inject a second AEC.
 
@@ -265,19 +267,19 @@ jobs:
           license notices are included with the package and source.
           EOF
           cd package-track
-          zip -qry "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" .
-          cp "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" "$GITHUB_WORKSPACE/dist/"
-          file "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib"
-          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib" -verify_arch arm64
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-NaturalCapture-v10-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-NaturalCapture-v10-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-NaturalCapture-v10.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-NaturalCapture-v10.dylib" -verify_arch arm64
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-NaturalCapture-v10.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DeepVoice-CaptureGuard-v9
+          name: DeepVoice-NaturalCapture-v10
           path: |
-            dist/DeepVoice-CaptureGuard-v9.dylib
-            dist/DeepVoice-CaptureGuard-v9-Install.zip
+            dist/DeepVoice-NaturalCapture-v10.dylib
+            dist/DeepVoice-NaturalCapture-v10-Install.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

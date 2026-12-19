@@ -108,6 +108,7 @@ static _Atomic(int) DVA_AutoCleanEnabled = 0;
 static _Atomic(int) DVA_VoiceProcessingIODetected = 0;
 static _Atomic(int) DVA_NativeAGCState = -1;
 static _Atomic(int) DVA_NativeBypassState = -1;
+static _Atomic(uintptr_t) DVA_VoiceProcessingUnit = 0;
 static _Atomic(int) DVA_NativeAGCSetStatus = -999;
 static _Atomic(uint32_t) DVA_PitchRatioX100000 = 86000;
 static _Atomic(uint32_t) DVA_PitchStrengthX1000 = 1000;
@@ -430,6 +431,7 @@ static void DVA_InspectNativeVoiceProcessing(AudioUnit unit) {
     // Changing bypass or AGC from an injected tweak can conflict with the
     // application's own acoustic echo canceller and audio processing module.
     if (description.componentSubType != kAudioUnitSubType_VoiceProcessingIO) {
+        atomic_store_explicit(&DVA_VoiceProcessingUnit, 0, memory_order_release);
         atomic_store_explicit(&DVA_VoiceProcessingIODetected, 0, memory_order_relaxed);
         atomic_store_explicit(&DVA_NativeAGCState, -2, memory_order_relaxed);
         atomic_store_explicit(&DVA_NativeBypassState, -2, memory_order_relaxed);
@@ -438,6 +440,7 @@ static void DVA_InspectNativeVoiceProcessing(AudioUnit unit) {
     }
 
     atomic_store_explicit(&DVA_VoiceProcessingIODetected, 1, memory_order_relaxed);
+    atomic_store_explicit(&DVA_VoiceProcessingUnit, (uintptr_t)unit, memory_order_release);
 
     UInt32 bypass = 0;
     UInt32 bypassSize = sizeof(bypass);
@@ -480,8 +483,9 @@ static BOOL DVA_GetSupportedIOUnitSubtype(AudioUnit unit, uint32_t *subtypeOut) 
     AudioComponentDescription description = {0};
     if (AudioComponentGetDescription(component, &description) != noErr) return NO;
 
-    if (!DVA_CaptureRouteIsEligible(
-            description.componentType, description.componentSubType, 1, 1)) {
+    // RemoteIO is intentionally excluded.
+    if (description.componentType != DVA_CAPTURE_COMPONENT_TYPE_OUTPUT ||
+        description.componentSubType != DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
         return NO;
     }
 
@@ -495,15 +499,22 @@ static void DVA_PublishCaptureUnitIfValidated(AudioUnit unit, uint32_t subtype) 
         atomic_load_explicit(&DVA_CaptureInputEnabledUnit, memory_order_acquire);
     const uintptr_t formatUnit =
         atomic_load_explicit(&DVA_StreamFormatUnit, memory_order_acquire);
+    const uintptr_t voiceProcessingUnit =
+        atomic_load_explicit(&DVA_VoiceProcessingUnit, memory_order_acquire);
+    const int bypassState =
+        atomic_load_explicit(&DVA_NativeBypassState, memory_order_acquire);
+    const int voiceProcessingActive =
+        (voiceProcessingUnit == address && bypassState == 0);
 
     if (enabledUnit == address && formatUnit == address &&
-        DVA_CaptureRouteIsEligible(kAudioUnitType_Output, subtype, 1, 1)) {
+        DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            subtype, 1, 1, voiceProcessingActive)) {
         atomic_store_explicit(&DVA_CaptureUnitSubtype, subtype, memory_order_relaxed);
         atomic_store_explicit(&DVA_CaptureUnit, address, memory_order_release);
         atomic_fetch_add_explicit(&DVA_CaptureUnitValidationCount, 1,
                                   memory_order_relaxed);
     } else {
-        // Fail closed: a stale or mismatched unit must never receive mic DSP.
+        // No DSP unless this exact unit has active Apple voice processing.
         atomic_store_explicit(&DVA_CaptureUnit, 0, memory_order_release);
         atomic_store_explicit(&DVA_CaptureUnitSubtype, 0, memory_order_relaxed);
     }
@@ -524,12 +535,21 @@ static OSStatus DVA_MonitoredAudioUnitSetProperty(
 
     const BOOL relevantProperty =
         propertyID == kAudioOutputUnitProperty_EnableIO ||
-        propertyID == kAudioUnitProperty_StreamFormat;
+        propertyID == kAudioUnitProperty_StreamFormat ||
+        propertyID == kAUVoiceIOProperty_BypassVoiceProcessing;
     if (!relevantProperty) return status;
 
     uint32_t subtype = 0;
     const BOOL supportedIOUnit = DVA_GetSupportedIOUnitSubtype(unit, &subtype);
     if (!supportedIOUnit) return status;
+
+    // Re-read the same unit after any live voice-processing bypass change.
+    if (propertyID == kAUVoiceIOProperty_BypassVoiceProcessing &&
+        scope == kAudioUnitScope_Global && element == 0) {
+        DVA_InspectNativeVoiceProcessing(unit);
+        DVA_PublishCaptureUnitIfValidated(unit, subtype);
+        return status;
+    }
 
     // A unit is considered a microphone-capture candidate only when the
     // platform I/O unit reports input hardware enabled on input bus 1.
@@ -886,7 +906,7 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
          "دفعات PCM16 المحللة: %llu | العينات: %llu\n"
          "دفعات غير صامتة: %llu | شبه صامتة: %llu\n"
          "RMS: الأخير=%.4f، الأعلى=%.4f | الذروة: الأخيرة=%.4f، الأعلى=%.4f\n"
-         "التخشين: %@ | دفعات المعالجة: %llu | الإطارات: %llu\n"
+         "تعديل الطبقة: %@ | دفعات المعالجة: %llu | الإطارات: %llu\n"
          "محرك التخشين: %@ | التأخير الداخلي: دخل=%d، خرج=%d عينة | دفعات=%llu | معالجة=%llu | تجاوز=%llu إطار\n"
          "حماية الأداء: قاطع=%@، سبب=%d، استدعاءات بطيئة=%llu، أقصى زمن=%llu us، تجاوزات التزامن=%llu\n"
          "الإعدادات: نسبة الطبقة=%.3f، قوة خفض الطبقة=%.2f، الخرج=%.2f، الدفء=%.2f، الضغط=%.2f، خفض الضجيج=%.2f\n"
@@ -1624,7 +1644,7 @@ static void DVA_Update(void) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"DVA.DeepVoice.Enabled"];
     }
     uint64_t processed = atomic_load_explicit(&DVA_DeepVoiceProcessedBuffers, memory_order_relaxed);
-    [DVAPitchButton setTitle:(enabled ? @"تخشين ✓" : @"تخشين") forState:UIControlStateNormal];
+    [DVAPitchButton setTitle:(enabled ? @"تعديل الطبقة ✓" : @"تعديل الطبقة") forState:UIControlStateNormal];
     [DVAPitchButton setTitleColor:(enabled ? UIColor.systemGreenColor : UIColor.systemYellowColor) forState:UIControlStateNormal];
     [DVAAutoButton setTitle:(autoClean ? @"تنقية ✓" : @"تنقية") forState:UIControlStateNormal];
     [DVAAutoButton setTitleColor:(autoClean ? UIColor.systemGreenColor : UIColor.systemYellowColor) forState:UIControlStateNormal];
@@ -1632,11 +1652,13 @@ static void DVA_Update(void) {
         DVA_PitchEngineInputLatencySamples() + DVA_PitchEngineOutputLatencySamples();
     const int latencyMs = latencySamples > 0 ? (latencySamples * 1000) / 48000 : 0;
     if (DVA_PitchEngineIsTripped()) {
-        DVAInfoLabel.text = @"حماية الأداء: أوقفت التخشين تلقائياً";
+        DVAInfoLabel.text = @"حماية الأداء: أوقفت تعديل الطبقة تلقائياً";
     } else if (!atomic_load_explicit(&DVA_RenderHookInstalled, memory_order_relaxed)) {
         DVAInfoLabel.text = @"وضع آمن: لا اعتراض لمسار المايك";
+    } else if (atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire) == 0) {
+        DVAInfoLabel.text = @"حماية الصدى: بانتظار VoiceProcessingIO فعّالة؛ الصوت يمر دون تعديل";
     } else {
-        DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@  |  تخشين %@  |  %llu | %dms",
+        DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@  |  تعديل الطبقة %@  |  %llu | %dms",
                              autoClean ? @"تعمل" : @"متوقفة",
                              enabled ? @"يعمل" : @"متوقف",
                              (unsigned long long)processed,
@@ -1681,12 +1703,12 @@ static void DVA_StoreControlSettings(void) {
                forKey:@"DVA.DeepVoice.Enabled"];
     [defaults setBool:(atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed) != 0)
                forKey:@"DVA.AutoClean.Enabled"];
-    [defaults setFloat:DVASliders[0] ? DVASliders[0].value : -1.2f forKey:@"DVA.DeepVoice.Pitch"];
-    [defaults setFloat:DVASliders[1] ? DVASliders[1].value : 100.0f forKey:@"DVA.DeepVoice.Mix"];
-    [defaults setFloat:DVASliders[2] ? DVASliders[2].value : 6.0f forKey:@"DVA.DeepVoice.Warmth"];
+    [defaults setFloat:DVASliders[0] ? DVASliders[0].value : 0.0f forKey:@"DVA.DeepVoice.Pitch"];
+    [defaults setFloat:DVASliders[1] ? DVASliders[1].value : 0.0f forKey:@"DVA.DeepVoice.Mix"];
+    [defaults setFloat:DVASliders[2] ? DVASliders[2].value : 0.0f forKey:@"DVA.DeepVoice.Warmth"];
     [defaults setFloat:DVASliders[3] ? DVASliders[3].value : 100.0f forKey:@"DVA.DeepVoice.Output"];
-    [defaults setFloat:DVASliders[4] ? DVASliders[4].value : 20.0f forKey:@"DVA.DeepVoice.Compressor"];
-    [defaults setFloat:DVASliders[5] ? DVASliders[5].value : 8.0f forKey:@"DVA.DeepVoice.Gate"];
+    [defaults setFloat:DVASliders[4] ? DVASliders[4].value : 0.0f forKey:@"DVA.DeepVoice.Compressor"];
+    [defaults setFloat:DVASliders[5] ? DVASliders[5].value : 0.0f forKey:@"DVA.DeepVoice.Gate"];
 }
 
 static void DVA_ApplySliderValues(float pitch,
@@ -1905,6 +1927,30 @@ static void DVA_LoadControlSettings(void) {
         [defaults setInteger:6 forKey:@"DVA.AudioProfile.Version"];
     }
 
+    if (profileVersion < 7) {
+        // Preserve the v6 profile, then make the user's natural voice the default.
+        [defaults setFloat:pitch forKey:@"DVA.LegacyV6.Pitch"];
+        [defaults setFloat:mix forKey:@"DVA.LegacyV6.Mix"];
+        [defaults setFloat:warmth forKey:@"DVA.LegacyV6.Warmth"];
+        [defaults setFloat:output forKey:@"DVA.LegacyV6.Output"];
+        [defaults setFloat:compressor forKey:@"DVA.LegacyV6.Compressor"];
+        [defaults setFloat:gate forKey:@"DVA.LegacyV6.Gate"];
+        [defaults setBool:enabled forKey:@"DVA.LegacyV6.DeepVoice.Enabled"];
+        [defaults setBool:autoClean forKey:@"DVA.LegacyV6.AutoClean.Enabled"];
+
+        enabled = NO;
+        autoClean = NO;
+        pitch = 0.0f;
+        mix = 0.0f;
+        warmth = 0.0f;
+        output = 100.0f;
+        compressor = 0.0f;
+        gate = 0.0f;
+        [defaults setBool:NO forKey:@"DVA.DeepVoice.Enabled"];
+        [defaults setBool:NO forKey:@"DVA.AutoClean.Enabled"];
+        [defaults setInteger:7 forKey:@"DVA.AudioProfile.Version"];
+    }
+
     // Never auto-reactivate an injected audio hook or DSP effect on a later launch.
     // Keep the last choices for diagnostics, but make every startup pass-through.
     [defaults setBool:enabled forKey:@"DVA.LastSession.DeepVoice.Enabled"];
@@ -1948,14 +1994,16 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
             DVA_ApplySliderValues(-3.0f, 100.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 4: { // Restore a saved profile, but only after safe initialization.
-            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV5.Pitch"]
-                ? @"DVA.LegacyV5."
-                : ([defaults objectForKey:@"DVA.LegacyV4.Pitch"]
+            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV6.Pitch"]
+                ? @"DVA.LegacyV6."
+                : ([defaults objectForKey:@"DVA.LegacyV5.Pitch"]
+                    ? @"DVA.LegacyV5."
+                    : ([defaults objectForKey:@"DVA.LegacyV4.Pitch"]
                     ? @"DVA.LegacyV4."
                     : ([defaults objectForKey:@"DVA.LegacyV3.Pitch"]
                         ? @"DVA.LegacyV3."
                         : ([defaults objectForKey:@"DVA.LegacyV2.Pitch"]
-                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1.")));
+                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1."))));
             NSString *pitchKey = [prefix stringByAppendingString:@"Pitch"];
             if (![defaults objectForKey:pitchKey]) return NO;
             BOOL oldDeep = [defaults boolForKey:[prefix stringByAppendingString:@"DeepVoice.Enabled"]];
@@ -2087,7 +2135,7 @@ static void DVA_ShowPanel(void) {
          forControlEvents:UIControlEventTouchUpInside];
     [header addSubview:autoButton];
 
-    UIButton *pitch = DVA_Button(@"تخشين", CGRectMake(deepX, 4.0, 68.0, 28.0),
+    UIButton *pitch = DVA_Button(@"تعديل الطبقة", CGRectMake(deepX, 4.0, 68.0, 28.0),
                                  UIColor.systemYellowColor, 10.0);
     [pitch addTarget:[DVAActionTarget sharedTarget]
               action:@selector(togglePitch:)
@@ -2181,7 +2229,7 @@ static void DVA_ShowPanel(void) {
         DVA_PitchEngineInputLatencySamples() + DVA_PitchEngineOutputLatencySamples();
     const int pitchLatencyMs = pitchLatencySamples > 0
         ? (pitchLatencySamples * 1000) / 48000 : 0;
-    engineStatus.text = @"الميكروفون يبدأ بوضع آمن دون اعتراض.\nللتخشين: أغلق المايك، فعّل المؤثر، ثم افتحه.";
+    engineStatus.text = @"الميكروفون يبدأ بوضع آمن دون اعتراض.\nلتعديل الطبقة: أغلق المايك، فعّل المؤثر، ثم افتحه.";
     engineStatus.textColor = UIColor.systemYellowColor;
     engineStatus.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightMedium];
     engineStatus.textAlignment = NSTextAlignmentRight;
@@ -2200,6 +2248,7 @@ static void DVA_ShowPanel(void) {
     CGFloat presetWidth = (controls.bounds.size.width - 36.0) / 5.0;
     NSUserDefaults *profileDefaults = [NSUserDefaults standardUserDefaults];
     BOOL hasLegacyProfile = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
+        [profileDefaults objectForKey:@"DVA.LegacyV6.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV5.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV4.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
@@ -2221,12 +2270,12 @@ static void DVA_ShowPanel(void) {
         DVAPresetButtons[i] = preset;
     }
 
-    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -3.0f, 2.0f, -2.5f, 62.0);
-    DVA_CreateSliderRow(controls, 1, @"قوة خفض الطبقة", 0.0f, 100.0f, 100.0f, 106.0);
-    DVA_CreateSliderRow(controls, 2, @"دفء الصوت", 0.0f, 100.0f, 6.0f, 150.0);
+    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -3.0f, 2.0f, 0.0f, 62.0);
+    DVA_CreateSliderRow(controls, 1, @"قوة خفض الطبقة", 0.0f, 100.0f, 0.0f, 106.0);
+    DVA_CreateSliderRow(controls, 2, @"دفء الصوت", 0.0f, 100.0f, 0.0f, 150.0);
     DVA_CreateSliderRow(controls, 3, @"مستوى الصوت", 50.0f, 150.0f, 100.0f, 194.0);
-    DVA_CreateSliderRow(controls, 4, @"ضغط الصوت", 0.0f, 100.0f, 20.0f, 238.0);
-    DVA_CreateSliderRow(controls, 5, @"خفض الضجيج بين الكلام", 0.0f, 100.0f, 8.0f, 282.0);
+    DVA_CreateSliderRow(controls, 4, @"ضغط الصوت", 0.0f, 100.0f, 0.0f, 238.0);
+    DVA_CreateSliderRow(controls, 5, @"خفض الضجيج بين الكلام", 0.0f, 100.0f, 0.0f, 282.0);
     controls.contentSize = CGSizeMake(controls.bounds.size.width, 330.0);
 
     DVA_LoadControlSettings();
@@ -2241,6 +2290,7 @@ static void DVA_ShowPanel(void) {
     characters.hidden = !DVACharactersTabSelected;
 
     BOOL legacyProfileAvailable = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
+        [profileDefaults objectForKey:@"DVA.LegacyV6.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV5.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV4.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
@@ -2256,7 +2306,7 @@ static void DVA_ShowPanel(void) {
     DVACopyButton = copy;
     DVAPitchButton = pitch;
     int dspEnabled = atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
-    [pitch setTitle:(dspEnabled ? @"تخشين ✓" : @"تخشين") forState:UIControlStateNormal];
+    [pitch setTitle:(dspEnabled ? @"تعديل الطبقة ✓" : @"تعديل الطبقة") forState:UIControlStateNormal];
     [pitch setTitleColor:(dspEnabled ? UIColor.systemGreenColor : UIColor.systemYellowColor) forState:UIControlStateNormal];
     DVAMinimizeButton = minimize;
     DVACloseButton = close;
@@ -2300,7 +2350,7 @@ static void DVA_ShowPanel(void) {
 
     atomic_store_explicit(&DVA_DeepVoiceEnabled, enabled, memory_order_release);
     [[NSUserDefaults standardUserDefaults] setBool:(enabled != 0) forKey:@"DVA.DeepVoice.Enabled"];
-    [sender setTitle:(enabled ? @"تخشين ✓" : @"تخشين") forState:UIControlStateNormal];
+    [sender setTitle:(enabled ? @"تعديل الطبقة ✓" : @"تعديل الطبقة") forState:UIControlStateNormal];
     [sender setTitleColor:(enabled ? UIColor.systemGreenColor : UIColor.systemYellowColor)
                  forState:UIControlStateNormal];
     DVA_Update();
