@@ -5,6 +5,10 @@
 #define TEST_GENERATOR_COMPONENT_TYPE ((UInt32)0x6175676eu) // 'augn'
 
 int main(void) {
+    if (DVA_CAPTURE_VOICE_PROCESSING_INPUT_ELEMENT != 1u) {
+        fprintf(stderr, "VoiceProcessingIO microphone input element must remain 1.\n");
+        return 9;
+    }
     if (!DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1)) return 1;
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,

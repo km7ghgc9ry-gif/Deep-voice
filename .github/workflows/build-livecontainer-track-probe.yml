@@ -1,4 +1,4 @@
-name: Build Deep Voice Early Capture Observer v11
+name: Build Deep Voice VoiceProcessing Element Fix v12
 
 on:
   push:
@@ -174,20 +174,21 @@ jobs:
           mkdir -p package-track
           cp build-track/DeltaAudioTrackProbe.dylib package-track/
           mkdir -p dist
-          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-EarlyObserver-v11.dylib
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-ElementFix-v12.dylib
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
           cat > package-track/README.txt <<'EOF'
-          DEEP VOICE EARLY CAPTURE OBSERVER v11 (EXPERIMENTAL)
+          DEEP VOICE ELEMENT FIX v12 (EXPERIMENTAL)
 
           CAPTURE ROUTE GUARD (EXPERIMENTAL)
           The render hook always calls Apple's original AudioUnitRender exactly once.
           It only mutates bus 1 after validating the exact AudioUnit instance as
           VoiceProcessingIO, observing input EnableIO on Input scope, element 1,
           enabled=1, observing the mic stream format on Output scope, element 1,
-          and confirming kAUVoiceIOProperty_BypassVoiceProcessing reads 0 for
-          that same instance. RemoteIO, bus 0, bypassed voice processing, and
+          and confirming kAUVoiceIOProperty_BypassVoiceProcessing reads 0 on global
+          scope, element 1 (the microphone input element) for that same instance.
+          RemoteIO, bus 0, bypassed voice processing, and
           unknown units pass through untouched. The predicate is tested in
           native CI. If the host configures its AudioUnit before this dylib constructor
           runs, the observer may still miss the initial configuration and will fail closed.
@@ -238,9 +239,9 @@ jobs:
           This tweak does not overwrite Roblox's AVAudioSession mode or replace its
           audio unit. AVAudioSessionModeVoiceChat alone does not guarantee AEC:
           Apple documents that voice-specific processing requires Voice Processing
-          I/O or AVAudioEngine voice processing. The report inspects whether
-          VoiceProcessingIO is present and whether its bypass/AGC properties can
-          be read. DSP is additionally blocked unless bypass is confirmed as 0.
+          I/O or AVAudioEngine voice processing. The report inspects VoiceProcessingIO and reads its bypass/AGC properties on
+          global scope, element 1, matching WebRTC's iOS input-bus convention.
+          DSP is blocked unless bypass is confirmed as 0.
           This does not prove residual echo is eliminated in every Roblox route.
           WebRTC AEC also needs the synchronized far-end render reference; this
           tweak does not own that stream, so it does not inject a second AEC.
@@ -267,19 +268,19 @@ jobs:
           license notices are included with the package and source.
           EOF
           cd package-track
-          zip -qry "$GITHUB_WORKSPACE/DeepVoice-EarlyObserver-v11-Install.zip" .
-          cp "$GITHUB_WORKSPACE/DeepVoice-EarlyObserver-v11-Install.zip" "$GITHUB_WORKSPACE/dist/"
-          file "$GITHUB_WORKSPACE/dist/DeepVoice-EarlyObserver-v11.dylib"
-          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-EarlyObserver-v11.dylib" -verify_arch arm64
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-EarlyObserver-v11.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-ElementFix-v12-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-ElementFix-v12-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-ElementFix-v12.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-ElementFix-v12.dylib" -verify_arch arm64
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-ElementFix-v12.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DeepVoice-EarlyObserver-v11
+          name: DeepVoice-ElementFix-v12
           path: |
-            dist/DeepVoice-EarlyObserver-v11.dylib
-            dist/DeepVoice-EarlyObserver-v11-Install.zip
+            dist/DeepVoice-ElementFix-v12.dylib
+            dist/DeepVoice-ElementFix-v12-Install.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

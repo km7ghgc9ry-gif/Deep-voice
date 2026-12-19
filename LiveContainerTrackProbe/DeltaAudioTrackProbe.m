@@ -108,6 +108,8 @@ static _Atomic(int) DVA_AutoCleanEnabled = 0;
 static _Atomic(int) DVA_VoiceProcessingIODetected = 0;
 static _Atomic(int) DVA_NativeAGCState = -1;
 static _Atomic(int) DVA_NativeBypassState = -1;
+static _Atomic(int) DVA_NativeBypassGetStatus = -999;
+static _Atomic(int) DVA_NativeAGCGetStatus = -999;
 static _Atomic(uintptr_t) DVA_VoiceProcessingUnit = 0;
 static _Atomic(uint64_t) DVA_RemoteIOConfigEvents = 0;
 static _Atomic(uint64_t) DVA_VoiceProcessingIOConfigEvents = 0;
@@ -438,6 +440,8 @@ static void DVA_InspectNativeVoiceProcessing(AudioUnit unit) {
         atomic_store_explicit(&DVA_VoiceProcessingIODetected, 0, memory_order_relaxed);
         atomic_store_explicit(&DVA_NativeAGCState, -2, memory_order_relaxed);
         atomic_store_explicit(&DVA_NativeBypassState, -2, memory_order_relaxed);
+        atomic_store_explicit(&DVA_NativeBypassGetStatus, -999, memory_order_relaxed);
+        atomic_store_explicit(&DVA_NativeAGCGetStatus, -999, memory_order_relaxed);
         atomic_store_explicit(&DVA_NativeAGCSetStatus, -998, memory_order_relaxed);
         return;
     }
@@ -451,9 +455,11 @@ static void DVA_InspectNativeVoiceProcessing(AudioUnit unit) {
         unit,
         kAUVoiceIOProperty_BypassVoiceProcessing,
         kAudioUnitScope_Global,
-        0,
+        DVA_CAPTURE_VOICE_PROCESSING_INPUT_ELEMENT,
         &bypass,
         &bypassSize);
+    atomic_store_explicit(
+        &DVA_NativeBypassGetStatus, (int)bypassStatus, memory_order_relaxed);
     atomic_store_explicit(
         &DVA_NativeBypassState,
         bypassStatus == noErr ? (bypass ? 1 : 0) : -1,
@@ -465,9 +471,11 @@ static void DVA_InspectNativeVoiceProcessing(AudioUnit unit) {
         unit,
         kAUVoiceIOProperty_VoiceProcessingEnableAGC,
         kAudioUnitScope_Global,
-        0,
+        DVA_CAPTURE_VOICE_PROCESSING_INPUT_ELEMENT,
         &agc,
         &agcSize);
+    atomic_store_explicit(
+        &DVA_NativeAGCGetStatus, (int)agcStatus, memory_order_relaxed);
     atomic_store_explicit(
         &DVA_NativeAGCState,
         agcStatus == noErr ? (agc ? 1 : 0) : -1,
@@ -556,7 +564,8 @@ static OSStatus DVA_MonitoredAudioUnitSetProperty(
 
     // Re-read the same unit after any live voice-processing bypass change.
     if (propertyID == kAUVoiceIOProperty_BypassVoiceProcessing &&
-        scope == kAudioUnitScope_Global && element == 0) {
+        scope == kAudioUnitScope_Global &&
+        element == DVA_CAPTURE_VOICE_PROCESSING_INPUT_ELEMENT) {
         DVA_InspectNativeVoiceProcessing(unit);
         DVA_PublishCaptureUnitIfValidated(unit, subtype);
         return status;
@@ -886,6 +895,10 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         atomic_load_explicit(&DVA_NativeAGCState, memory_order_relaxed);
     int nativeBypass =
         atomic_load_explicit(&DVA_NativeBypassState, memory_order_relaxed);
+    int nativeBypassGetStatus =
+        atomic_load_explicit(&DVA_NativeBypassGetStatus, memory_order_relaxed);
+    int nativeAGCGetStatus =
+        atomic_load_explicit(&DVA_NativeAGCGetStatus, memory_order_relaxed);
     int nativeAGCSetStatus =
         atomic_load_explicit(&DVA_NativeAGCSetStatus, memory_order_relaxed);
     int pitchEngineReady = DVA_PitchEngineIsReady();
@@ -931,7 +944,7 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
          "الحماية: تجاوز السقف=%llu، إطارات خفض الضجيج=%llu\n"
          "مزج Dry/Wet: غير مطبق؛ خرج تغيير الطبقة متأخر، لذلك مزجه بالصوت الآني قد يصنع صدى/تمشيط.\n"
          "التنقية: %@ | RNNoise: %@ | إطارات RNNoise: %llu | دفعات متخطاة (حجم إطار غير مناسب): %llu\n"
-         "وحدة VoiceProcessingIO: %@ | AGC النظام: %@ | تجاوز المعالجة: %@ | نتيجة ضبط AGC=%d\n"
+         "وحدة VoiceProcessingIO: %@ | AGC النظام: %@ | تجاوز المعالجة: %@ | قراءة Bypass=%d | قراءة AGC=%d | نتيجة ضبط AGC=%d\n"
          "تتم إزالة الضوضاء العصبية أثناء الكلام عند جاهزية RNNoise.",
         renderInstalled ? @"installed" : @"not installed",
         setPropertyInstalled ? @"installed" : @"not installed",
@@ -999,6 +1012,8 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         vpioDetected ? @"نعم" : (nativeAGC == -2 ? @"لا" : @"غير معروف"),
         nativeAGC == 1 ? @"يعمل" : (nativeAGC == 0 ? @"متوقف" : @"غير معروف"),
         nativeBypass == 1 ? @"نعم" : (nativeBypass == 0 ? @"لا" : @"غير معروف"),
+        nativeBypassGetStatus,
+        nativeAGCGetStatus,
         nativeAGCSetStatus];
 }
 
