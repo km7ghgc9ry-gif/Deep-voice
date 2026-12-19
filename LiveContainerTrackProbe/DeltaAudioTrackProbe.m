@@ -2468,9 +2468,13 @@ static void DVA_ShowPanel(void) {
         DVAPresetButtons[i] = preset;
     }
 
-    DVA_CreateSliderRow(controls,0,@"خفض الطبقة",-3,2,0,62);
-    DVA_CreateSliderRow(controls,1,@"قوة خفض الطبقة",0,100,0,106);
-    controls.contentSize=CGSizeMake(controls.bounds.size.width,154);
+    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -3.0f, 2.0f, 0.0f, 62.0);
+    DVA_CreateSliderRow(controls, 1, @"قوة خفض الطبقة", 0.0f, 100.0f, 0.0f, 106.0);
+    DVA_CreateSliderRow(controls, 2, @"دفء الصوت", 0.0f, 100.0f, 0.0f, 150.0);
+    DVA_CreateSliderRow(controls, 3, @"مستوى الصوت", 50.0f, 150.0f, 100.0f, 194.0);
+    DVA_CreateSliderRow(controls, 4, @"ضغط الصوت", 0.0f, 100.0f, 0.0f, 238.0);
+    DVA_CreateSliderRow(controls, 5, @"خفض الضجيج بين الكلام", 0.0f, 100.0f, 0.0f, 282.0);
+    controls.contentSize = CGSizeMake(controls.bounds.size.width, 330.0);
     DVA_LoadControlSettings();DVA_LoadMixerSettings();
     DVASettingsTabButton=settingsTab;DVAMixerTabButton=mixerTab;DVACharactersTabButton=charactersTab;
     DVAControlScroll=controls;DVAMixerScroll=mixer;DVACharacterScroll=characters;
@@ -2576,10 +2580,14 @@ static void DVA_ShowPanel(void) {
     });
 }
 - (void)sliderChanged:(UISlider *)sender {
-    float pitch=DVASliders[0]?DVASliders[0].value:0,mix=DVASliders[1]?DVASliders[1].value:0;
-    float warmth=DVASliders[2]?DVASliders[2].value:0,output=DVASliders[3]?DVASliders[3].value:100;
-    float compressor=DVASliders[4]?DVASliders[4].value:0,gate=DVASliders[5]?DVASliders[5].value:0;
-    DVA_ApplySliderValues(pitch,mix,warmth,output,compressor,gate);DVA_Update();
+    float pitch = DVASliders[0] ? DVASliders[0].value : -2.6f;
+    float mix = DVASliders[1] ? DVASliders[1].value : 100.0f;
+    float warmth = DVASliders[2] ? DVASliders[2].value : 25.0f;
+    float output = DVASliders[3] ? DVASliders[3].value : 100.0f;
+    float compressor = DVASliders[4] ? DVASliders[4].value : 35.0f;
+    float gate = DVASliders[5] ? DVASliders[5].value : 0.0f;
+    DVA_ApplySliderValues(pitch, mix, warmth, output, compressor, gate);
+    DVA_Update();
 }
 - (void)toggleMixer:(UIButton *)sender {
     int was=atomic_load_explicit(&DVA_MixerEnabled,memory_order_relaxed),on=was?0:1;
