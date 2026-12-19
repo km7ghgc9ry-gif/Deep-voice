@@ -132,7 +132,7 @@ extern "C" int DVA_PitchEngineInitialize(double sampleRate) {
 
 extern "C" void DVA_PitchEngineSetSemitones(float semitones) {
     if (!std::isfinite(semitones)) semitones = 0.0f;
-    semitones = clampFloat(semitones, -3.0f, 2.0f);
+    semitones = clampFloat(semitones, -1.5f, 1.0f);
     gTargetSemitonesMilli.store(
         static_cast<int>(std::lround(semitones * 1000.0f)),
         std::memory_order_release);
