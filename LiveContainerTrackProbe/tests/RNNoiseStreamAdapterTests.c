@@ -32,6 +32,15 @@ static int fake_delayed_denoiser(void *context,
     return 1;
 }
 
+static int processor_failure(void *context,
+                             const int16_t *input,
+                             int16_t *output) {
+    (void)context;
+    (void)input;
+    (void)output;
+    return 0;
+}
+
 static int16_t input_sample(uint32_t index) {
     return (int16_t)((int32_t)((index * 37u) % 20001u) - 10000);
 }
@@ -101,12 +110,59 @@ int main(void) {
         assert(output[i] == expected);
     }
 
-    /* Reset restores the fixed initial delay and clears any partial frame. */
+    /*
+     * Reset must discard a partial frame and the prior model's delayed audio.
+     * Run a fresh stream after reset and verify the initial delay/alignment
+     * are identical and there is no sample leakage from the preceding stream.
+     */
     DVA_RNNoiseStreamReset(&stream);
+    memset(&fake, 0, sizeof(fake));
     assert(stream.inputCount == 0);
     assert(stream.outputCount == DVA_RNNOISE_STREAM_INITIAL_DELAY);
     assert(stream.queueOverflows == 0 && stream.queueUnderflows == 0);
 
-    puts("PASS: irregular callback sizes, exact sample continuity, 480-sample framing, 20ms latency, and safe reset.");
+    int16_t resetInput[1920];
+    int16_t resetOutput[1920];
+    for (uint32_t i = 0; i < 1920; ++i) resetInput[i] = input_sample(i + 9000u);
+    const uint32_t resetChunks[] = {160, 320, 640, 800};
+    uint32_t resetOffset = 0;
+    uint32_t resetChunkIndex = 0;
+    while (resetOffset < 1920) {
+        uint32_t count = resetChunks[resetChunkIndex++];
+        if (count > 1920u - resetOffset) count = 1920u - resetOffset;
+        int16_t block[800];
+        memcpy(block, &resetInput[resetOffset], count * sizeof(int16_t));
+        DVA_RNNoiseStreamProcess(&stream, block, count,
+                                 fake_delayed_denoiser, &fake);
+        memcpy(&resetOutput[resetOffset], block, count * sizeof(int16_t));
+        resetOffset += count;
+    }
+    for (uint32_t i = 0; i < DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES; ++i) {
+        assert(resetOutput[i] == 0);
+    }
+    for (uint32_t i = DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES;
+         i < 1920u; ++i) {
+        assert(resetOutput[i] ==
+               (int16_t)(resetInput[i - DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES] / 2));
+    }
+
+    /*
+     * A processor failure must fall back to the raw complete frame and keep
+     * sample cadence stable rather than emitting stale/uninitialized memory.
+     */
+    DVA_RNNoiseStreamInit(&stream);
+    int16_t failureInput[960];
+    int16_t failureOutput[960];
+    for (uint32_t i = 0; i < 960; ++i) failureInput[i] = input_sample(i + 18000u);
+    DVA_RNNoiseStreamProcess(&stream, failureInput, 960,
+                             processor_failure, NULL);
+    memcpy(failureOutput, failureInput, sizeof(failureOutput));
+    for (uint32_t i = 0; i < 480; ++i) assert(failureOutput[i] == 0);
+    for (uint32_t i = 480; i < 960; ++i) {
+        assert(failureOutput[i] == input_sample(i - 480u + 18000u));
+    }
+    assert(stream.queueOverflows == 0 && stream.queueUnderflows == 0);
+
+    puts("PASS: irregular callbacks, frame alignment, 20ms latency, clean reset, and processor-failure fallback.");
     return 0;
 }
