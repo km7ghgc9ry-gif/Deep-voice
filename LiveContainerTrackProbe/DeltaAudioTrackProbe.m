@@ -109,6 +109,9 @@ static _Atomic(int) DVA_VoiceProcessingIODetected = 0;
 static _Atomic(int) DVA_NativeAGCState = -1;
 static _Atomic(int) DVA_NativeBypassState = -1;
 static _Atomic(uintptr_t) DVA_VoiceProcessingUnit = 0;
+static _Atomic(uint64_t) DVA_RemoteIOConfigEvents = 0;
+static _Atomic(uint64_t) DVA_VoiceProcessingIOConfigEvents = 0;
+static _Atomic(uint64_t) DVA_OtherIOConfigEvents = 0;
 static _Atomic(int) DVA_NativeAGCSetStatus = -999;
 static _Atomic(uint32_t) DVA_PitchRatioX100000 = 86000;
 static _Atomic(uint32_t) DVA_PitchStrengthX1000 = 1000;
@@ -483,12 +486,20 @@ static BOOL DVA_GetSupportedIOUnitSubtype(AudioUnit unit, uint32_t *subtypeOut) 
     AudioComponentDescription description = {0};
     if (AudioComponentGetDescription(component, &description) != noErr) return NO;
 
-    // RemoteIO is intentionally excluded.
-    if (description.componentType != DVA_CAPTURE_COMPONENT_TYPE_OUTPUT ||
-        description.componentSubType != DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
+    if (description.componentType != DVA_CAPTURE_COMPONENT_TYPE_OUTPUT) {
+        atomic_fetch_add_explicit(&DVA_OtherIOConfigEvents, 1, memory_order_relaxed);
+        return NO;
+    }
+    if (description.componentSubType == DVA_CAPTURE_SUBTYPE_REMOTE_IO) {
+        atomic_fetch_add_explicit(&DVA_RemoteIOConfigEvents, 1, memory_order_relaxed);
+        return NO;
+    }
+    if (description.componentSubType != DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
+        atomic_fetch_add_explicit(&DVA_OtherIOConfigEvents, 1, memory_order_relaxed);
         return NO;
     }
 
+    atomic_fetch_add_explicit(&DVA_VoiceProcessingIOConfigEvents, 1, memory_order_relaxed);
     if (subtypeOut) *subtypeOut = description.componentSubType;
     return YES;
 }
@@ -773,6 +784,12 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
     uint32_t captureSubtype = atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_relaxed);
     uint64_t captureValidations = atomic_load_explicit(&DVA_CaptureUnitValidationCount, memory_order_relaxed);
     uint64_t captureRejected = atomic_load_explicit(&DVA_CaptureUnitRejectedRenderCalls, memory_order_relaxed);
+    uint64_t remoteConfigEvents =
+        atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
+    uint64_t vpioConfigEvents =
+        atomic_load_explicit(&DVA_VoiceProcessingIOConfigEvents, memory_order_relaxed);
+    uint64_t otherConfigEvents =
+        atomic_load_explicit(&DVA_OtherIOConfigEvents, memory_order_relaxed);
 
     uint64_t formatCaptures =
         atomic_load_explicit(&DVA_StreamFormatCaptureCount, memory_order_relaxed);
@@ -894,6 +911,7 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
 
     return [NSString stringWithFormat:
         @"مراقبة قراءة الصوت: %@ | إعداد الصوت: %@ | نتيجة الربط=%d\n"
+         "أحداث إعداد الوحدات: RemoteIO=%llu | VoiceProcessingIO=%llu | أخرى=%llu\n"
          "إجمالي استدعاءات القراءة: %llu\n"
          "قناة الإدخال 1: %llu، الناجح: %llu، الإطارات: %llu، آخر دفعة: %u\n"
          "قناة الإخراج 0: %llu، الناجح: %llu\n"
@@ -918,6 +936,9 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         renderInstalled ? @"installed" : @"not installed",
         setPropertyInstalled ? @"installed" : @"not installed",
         bindResult,
+        (unsigned long long)remoteConfigEvents,
+        (unsigned long long)vpioConfigEvents,
+        (unsigned long long)otherConfigEvents,
         (unsigned long long)total,
         (unsigned long long)bus1,
         (unsigned long long)bus1OK,
@@ -1656,7 +1677,21 @@ static void DVA_Update(void) {
     } else if (!atomic_load_explicit(&DVA_RenderHookInstalled, memory_order_relaxed)) {
         DVAInfoLabel.text = @"وضع آمن: لا اعتراض لمسار المايك";
     } else if (atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire) == 0) {
-        DVAInfoLabel.text = @"حماية الصدى: بانتظار VoiceProcessingIO فعّالة؛ الصوت يمر دون تعديل";
+        const uint64_t remoteEvents =
+            atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
+        const uint64_t vpioEvents =
+            atomic_load_explicit(&DVA_VoiceProcessingIOConfigEvents, memory_order_relaxed);
+        const int bypassState =
+            atomic_load_explicit(&DVA_NativeBypassState, memory_order_relaxed);
+        if (vpioEvents == 0 && remoteEvents > 0) {
+            DVAInfoLabel.text = @"المسار المرصود RemoteIO فقط؛ المؤثر محجوب لحماية الصوت";
+        } else if (vpioEvents == 0) {
+            DVAInfoLabel.text = @"المراقبة مفعلة؛ بانتظار إنشاء وحدة VoiceProcessingIO";
+        } else if (bypassState != 0) {
+            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة لكن حالة معالجة Apple غير مؤكدة";
+        } else {
+            DVAInfoLabel.text = @"VoiceProcessingIO مرصودة؛ بانتظار اكتمال تعريف مدخل المايك";
+        }
     } else {
         DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@  |  تعديل الطبقة %@  |  %llu | %dms",
                              autoClean ? @"تعمل" : @"متوقفة",
@@ -1951,6 +1986,29 @@ static void DVA_LoadControlSettings(void) {
         [defaults setInteger:7 forKey:@"DVA.AudioProfile.Version"];
     }
 
+    if (profileVersion < 8) {
+        [defaults setFloat:pitch forKey:@"DVA.LegacyV7.Pitch"];
+        [defaults setFloat:mix forKey:@"DVA.LegacyV7.Mix"];
+        [defaults setFloat:warmth forKey:@"DVA.LegacyV7.Warmth"];
+        [defaults setFloat:output forKey:@"DVA.LegacyV7.Output"];
+        [defaults setFloat:compressor forKey:@"DVA.LegacyV7.Compressor"];
+        [defaults setFloat:gate forKey:@"DVA.LegacyV7.Gate"];
+        [defaults setBool:enabled forKey:@"DVA.LegacyV7.DeepVoice.Enabled"];
+        [defaults setBool:autoClean forKey:@"DVA.LegacyV7.AutoClean.Enabled"];
+
+        enabled = NO;
+        autoClean = NO;
+        pitch = -1.0f;
+        mix = 60.0f;
+        warmth = 0.0f;
+        output = 100.0f;
+        compressor = 0.0f;
+        gate = 0.0f;
+        [defaults setBool:NO forKey:@"DVA.DeepVoice.Enabled"];
+        [defaults setBool:NO forKey:@"DVA.AutoClean.Enabled"];
+        [defaults setInteger:8 forKey:@"DVA.AudioProfile.Version"];
+    }
+
     // Never auto-reactivate an injected audio hook or DSP effect on a later launch.
     // Keep the last choices for diagnostics, but make every startup pass-through.
     [defaults setBool:enabled forKey:@"DVA.LastSession.DeepVoice.Enabled"];
@@ -1994,8 +2052,10 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
             DVA_ApplySliderValues(-3.0f, 100.0f, 0.0f, 100.0f, 0.0f, 0.0f);
             break;
         case 4: { // Restore a saved profile, but only after safe initialization.
-            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV6.Pitch"]
-                ? @"DVA.LegacyV6."
+            NSString *prefix = [defaults objectForKey:@"DVA.LegacyV7.Pitch"]
+                ? @"DVA.LegacyV7."
+                : ([defaults objectForKey:@"DVA.LegacyV6.Pitch"]
+                    ? @"DVA.LegacyV6."
                 : ([defaults objectForKey:@"DVA.LegacyV5.Pitch"]
                     ? @"DVA.LegacyV5."
                     : ([defaults objectForKey:@"DVA.LegacyV4.Pitch"]
@@ -2003,7 +2063,7 @@ static BOOL DVA_SetPreset(NSUInteger preset) {
                     : ([defaults objectForKey:@"DVA.LegacyV3.Pitch"]
                         ? @"DVA.LegacyV3."
                         : ([defaults objectForKey:@"DVA.LegacyV2.Pitch"]
-                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1."))));
+                            ? @"DVA.LegacyV2." : @"DVA.LegacyV1.")))));
             NSString *pitchKey = [prefix stringByAppendingString:@"Pitch"];
             if (![defaults objectForKey:pitchKey]) return NO;
             BOOL oldDeep = [defaults boolForKey:[prefix stringByAppendingString:@"DeepVoice.Enabled"]];
@@ -2248,6 +2308,7 @@ static void DVA_ShowPanel(void) {
     CGFloat presetWidth = (controls.bounds.size.width - 36.0) / 5.0;
     NSUserDefaults *profileDefaults = [NSUserDefaults standardUserDefaults];
     BOOL hasLegacyProfile = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
+        [profileDefaults objectForKey:@"DVA.LegacyV7.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV6.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV5.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV4.Pitch"] != nil ||
@@ -2290,6 +2351,7 @@ static void DVA_ShowPanel(void) {
     characters.hidden = !DVACharactersTabSelected;
 
     BOOL legacyProfileAvailable = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
+        [profileDefaults objectForKey:@"DVA.LegacyV7.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV6.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV5.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV4.Pitch"] != nil ||
@@ -2446,9 +2508,11 @@ static void DVA_TryShow(int remaining) {
 
 __attribute__((constructor))
 static void DeltaAudioTrackProbeEntry(void) {
-    // Load-time work is deliberately minimal. No C++ DSP construction,
-    // RNNoise allocation or process-wide AudioUnit symbol rebinding here.
-    NSLog(@"[DeltaArabicVoice] Loaded in safe passthrough mode; audio hooks and DSP are deferred until explicit user activation.");
+    // Install passive route observers before Roblox/WebRTC configures its AudioUnit.
+    // DSP remains disabled; no pitch engine is created and RNNoise is not allocated.
+    const BOOL observerReady = DVA_InstallAudioUnitRenderMonitor();
+    NSLog(@"[DeltaArabicVoice] Early audio observer %@; microphone remains untouched until an effect is explicitly enabled.",
+          observerReady ? @"installed" : @"failed");
     dispatch_async(dispatch_get_main_queue(), ^{
         DVA_TryShow(12);
     });
