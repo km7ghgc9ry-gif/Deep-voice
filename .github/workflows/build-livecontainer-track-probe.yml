@@ -42,12 +42,13 @@ jobs:
             -o build-track/voice-pitch-tests
           ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-pitch-tests
 
-      - name: Test strict VPIO-only microphone capture guard
+      - name: Test strict VPIO DSP guard and isolated RemoteIO Mixer route
         shell: bash
         run: |
           set -euo pipefail
           clang -std=c11 -Wall -Wextra -Werror -ILiveContainerTrackProbe LiveContainerTrackProbe/tests/CaptureRouteGuardTests.c -framework AudioToolbox -o build-track/capture-route-tests
           ./build-track/capture-route-tests
+          python3 LiveContainerTrackProbe/tests/RemoteIOMixerIsolationTests.py
 
       - name: Run real-time mixer DSP regression tests
         shell: bash
@@ -208,16 +209,17 @@ jobs:
 
           CAPTURE ROUTE GUARD (STRICT, EXPERIMENTAL)
           The render hook always calls Apple's original AudioUnitRender exactly once.
-          DSP is permitted only on the exact VoiceProcessingIO instance after
-          input EnableIO is observed on Input scope, element 1, enabled=1; the
-          microphone stream format is observed on Output scope, element 1; and
+          Pitch and RNNoise are permitted only on the exact VoiceProcessingIO input
+          after input EnableIO is observed on Input scope, element 1, enabled=1;
+          the microphone stream format is observed on Output scope, element 1; and
           BypassVoiceProcessing reads as 0 for that same unit.
-          RemoteIO is always pass-through, even when its bus-1 mic input is enabled:
-          microphone identity does not prove acoustic echo cancellation. Bus 0,
-          disabled input, bypassed VPIO and unknown components remain untouched.
-          If Roblox exposes only RemoteIO, Deep Voice deliberately leaves the mic
-          unchanged. Use a headset or a host route with active VoiceProcessingIO;
-          this tweak does not take ownership of Roblox's AVAudioSession.
+          Mixer has a separate RemoteIO-only admission path: it requires the exact
+          unit's input EnableIO=1 and a supported mono packed PCM16 or Float32
+          microphone stream format. RemoteIO receives Mixer DSP only; pitch and
+          RNNoise remain blocked. RemoteIO does not prove acoustic echo cancellation.
+          Bus 0, other buses, disabled input, unsupported formats and unknown units
+          remain untouched. Use headphones for initial RemoteIO Mixer tests.
+          This tweak does not take ownership of Roblox's AVAudioSession.
           The route predicate is tested in native CI. If the host configures its
           AudioUnit before this dylib constructor runs, the observer may miss
           initial configuration and the effect will fail closed.
