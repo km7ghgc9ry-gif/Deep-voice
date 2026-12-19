@@ -167,6 +167,7 @@ static _Atomic(uint64_t) DVA_RNNoiseQueueOverflows = 0;
 static _Atomic(uint64_t) DVA_RNNoiseQueueUnderflows = 0;
 static _Atomic(uint64_t) DVA_RNNoiseUnsupportedFormatBuffers = 0;
 static _Atomic(uint32_t) DVA_RNNoisePendingSamples = 0;
+static _Atomic(int) DVA_RNNoiseStreamResetRequested = 0;
 static atomic_flag DVA_DSPRenderBusy = ATOMIC_FLAG_INIT;
 static _Atomic(uint64_t) DVA_DSPConcurrentBypasses = 0;
 static _Atomic(uint32_t) DVA_DiagnosticsSampleCounter = 0;
@@ -179,6 +180,7 @@ static void DVA_ResetRNNoiseStreamState(void) {
     DVA_RNNoiseHasPreviousFrame = 0;
     DVA_RNNoiseStreamUnit = 0;
     atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
+    atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 0, memory_order_relaxed);
 }
 
 /*
@@ -247,6 +249,12 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
 
     if (status != noErr || outputBus != 1 || !ioData ||
         (!deepEnabled && !autoClean && !mixerEnabled)) return;
+
+    if (autoClean &&
+        atomic_exchange_explicit(&DVA_RNNoiseStreamResetRequested, 0,
+                                 memory_order_acq_rel)) {
+        DVA_ResetRNNoiseStreamState();
+    }
 
     uintptr_t configuredUnit =
         atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
@@ -859,6 +867,9 @@ static OSStatus DVA_MonitoredAudioUnitRender(
                                outputBus, numberFrames, ioData);
     if (status != noErr) {
         atomic_fetch_add_explicit(&DVA_RenderErrors, 1, memory_order_relaxed);
+        if (atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed)) {
+            atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
+        }
         return status;
     }
 
@@ -905,6 +916,9 @@ static OSStatus DVA_MonitoredAudioUnitRender(
     // unexpectedly invokes two capture callbacks concurrently.
     if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy, memory_order_acquire)) {
         atomic_fetch_add_explicit(&DVA_DSPConcurrentBypasses, 1, memory_order_relaxed);
+        if (autoClean) {
+            atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
+        }
         return status;
     }
 
