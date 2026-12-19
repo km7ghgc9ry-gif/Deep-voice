@@ -34,6 +34,25 @@ int main(void) {
     if (DVA_CaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
             TEST_GENERIC_OUTPUT_SUBTYPE, 1, 1, 1)) return 8;
 
-    puts("PASS: only active VoiceProcessingIO microphone input is eligible; RemoteIO is pass-through.");
+    // Mixer-only RemoteIO admission requires the same-unit mic enable and a
+    // positively observed, supported stream format. It does not require AEC.
+    if (!DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 1, 0)) return 10;
+    if (DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 0, 1, 0)) return 11;
+    if (DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 0, 0)) return 12;
+    if (DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 0, 1, 1, 0)) return 13;
+    if (DVA_MixerCaptureRouteIsEligible(TEST_GENERIC_OUTPUT_SUBTYPE,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 1, 0)) return 14;
+    if (DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            TEST_GENERIC_OUTPUT_SUBTYPE, 1, 1, 1, 0)) return 15;
+    if (!DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1, 1)) return 16;
+    if (DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO, 1, 1, 1, 0)) return 17;
+
+    puts("PASS: Pitch/RNNoise remain active-VPIO-only; Mixer accepts only verified RemoteIO or active VPIO.");
     return 0;
 }
