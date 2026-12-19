@@ -25,4 +25,23 @@ static inline int DVA_CaptureRouteIsEligible(
            voiceProcessingActive != 0;
 }
 
+/* Mixer policy is intentionally wider than the pitch/RNNoise policy.
+ * Verified RemoteIO may run EQ/gain/comp/gate/limiter only; it does not imply AEC.
+ */
+static inline int DVA_MixerCaptureRouteIsEligible(
+    UInt32 componentType,
+    UInt32 componentSubType,
+    UInt32 renderBus,
+    int microphoneInputEnabled,
+    int streamFormatSupported,
+    int voiceProcessingActive) {
+    if (componentType != DVA_CAPTURE_COMPONENT_TYPE_OUTPUT ||
+        renderBus != 1 || microphoneInputEnabled == 0 ||
+        streamFormatSupported == 0) return 0;
+    if (componentSubType == DVA_CAPTURE_SUBTYPE_REMOTE_IO) return 1;
+    if (componentSubType == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO)
+        return voiceProcessingActive != 0;
+    return 0;
+}
+
 #endif
