@@ -37,7 +37,7 @@ static int16_t input_sample(uint32_t index) {
 }
 
 int main(void) {
-    static const uint32_t callbackSizes[] = {128, 256, 512, 240, 1024, 1536, 64};
+    static const uint32_t callbackSizes[] = {128, 256, 512, 240, 1024, 1536, 4096, 64};
     int16_t original[TOTAL_SAMPLES];
     int16_t output[TOTAL_SAMPLES];
     DVA_RNNoiseStream stream;
@@ -60,7 +60,7 @@ int main(void) {
         uint32_t count = request;
         if (count > TOTAL_SAMPLES - offset) count = TOTAL_SAMPLES - offset;
 
-        int16_t block[1536];
+        int16_t block[4096];
         assert(count <= sizeof(block) / sizeof(block[0]));
         memcpy(block, &original[offset], count * sizeof(int16_t));
 
