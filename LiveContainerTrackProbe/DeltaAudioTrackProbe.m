@@ -315,8 +315,9 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         return;
     }
 
-    if (ioData->mNumberBuffers != 1 || numberFrames == 0) {
+    if (ioData->mNumberBuffers != 1 || numberFrames == 0 || numberFrames > 4096) {
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
+        if (autoClean) atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
         return;
     }
     AudioBuffer *buffer = &ioData->mBuffers[0];
@@ -372,6 +373,14 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
                                   DVA_RNNoiseStreamState.inputCount,
                                   memory_order_relaxed);
         } else {
+            if (DVA_RNNoiseStreamUnit != 0) {
+                DVA_RNNoiseStreamReset(&DVA_RNNoiseStreamState);
+                memset(DVA_RNNoisePreviousInput, 0, sizeof(DVA_RNNoisePreviousInput));
+                DVA_RNNoisePreviousVAD = 0.0f;
+                DVA_RNNoiseHasPreviousFrame = 0;
+                DVA_RNNoiseStreamUnit = 0;
+                atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
+            }
             atomic_fetch_add_explicit(&DVA_RNNoiseSkippedBuffers, 1,
                                       memory_order_relaxed);
         }
