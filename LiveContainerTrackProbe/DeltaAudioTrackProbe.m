@@ -2276,8 +2276,9 @@ static void DVA_ShowPanel(void) {
     if (!window) return;
 
     CGFloat width = MIN(window.bounds.size.width - 16.0, 300.0);
-    CGFloat height = MIN(360.0, MAX(250.0, window.bounds.size.height - startY - window.safeAreaInsets.bottom - 8.0));
     CGFloat startY = MAX(window.safeAreaInsets.top + 10.0, 70.0);
+    CGFloat availableHeight = window.bounds.size.height - startY - window.safeAreaInsets.bottom - 8.0;
+    CGFloat height = MIN(360.0, MAX(250.0, availableHeight));
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) / 2.0, startY, width, height)];
     panel.backgroundColor = [UIColor colorWithWhite:0.035 alpha:0.96];
