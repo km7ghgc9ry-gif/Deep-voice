@@ -1,0 +1,283 @@
+name: Build Deep Voice Capture Guard v9
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "LiveContainerTrackProbe/**"
+      - ".github/workflows/build-livecontainer-track-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Apple toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Run native real-time pitch-engine regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-track
+          clang++ -std=c++11 -O1 -g -Wall -Wextra \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -DSIGNALSMITH_USE_ACCELERATE \
+            -ILiveContainerTrackProbe \
+            -ILiveContainerTrackProbe/third_party \
+            LiveContainerTrackProbe/VoicePitchEngine.cpp \
+            LiveContainerTrackProbe/tests/VoicePitchEngineTests.cpp \
+            -framework Accelerate \
+            -o build-track/voice-pitch-tests
+          ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-pitch-tests
+
+      - name: Test strict capture route predicate
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -Wall -Wextra -Werror -ILiveContainerTrackProbe LiveContainerTrackProbe/tests/CaptureRouteGuardTests.c -framework AudioToolbox -o build-track/capture-route-tests
+          ./build-track/capture-route-tests
+
+      - name: Build fishhook C object
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p build-track
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -fPIC -O2 \
+            -c LiveContainerTrackProbe/fishhook.c \
+            -o build-track/fishhook.o
+
+      - name: Download and verify pinned RNNoise model
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODEL_SHA="0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37"
+          MODEL_ARCHIVE="build-track/rnnoise_data-${MODEL_SHA}.tar.gz"
+          MODEL_URL="https://media.xiph.org/rnnoise/models/rnnoise_data-${MODEL_SHA}.tar.gz"
+          mkdir -p build-track/rnnoise-model
+          curl --fail --location --retry 3 --silent --show-error "$MODEL_URL" -o "$MODEL_ARCHIVE"
+          echo "${MODEL_SHA}  ${MODEL_ARCHIVE}" | shasum -a 256 -c
+          tar -xzf "$MODEL_ARCHIVE" -C build-track/rnnoise-model
+          MODEL_C="$(find build-track/rnnoise-model -type f -name rnnoise_data.c -print -quit)"
+          if [ -z "$MODEL_C" ]; then
+            echo "RNNoise model archive did not contain rnnoise_data.c"
+            tar -tzf "$MODEL_ARCHIVE" | head -80
+            exit 1
+          fi
+          MODEL_DIR="$(dirname "$MODEL_C")"
+          test -f "$MODEL_DIR/rnnoise_data.h"
+          echo "RNNOISE_MODEL_C=$MODEL_C" >> "$GITHUB_ENV"
+          echo "RNNOISE_MODEL_DIR=$MODEL_DIR" >> "$GITHUB_ENV"
+          echo "RNNoise model files verified in $MODEL_DIR"
+
+      - name: Build RNNoise arm64 iOS objects
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          RN_SRC="LiveContainerTrackProbe/rnnoise/src"
+          RN_INCLUDE="LiveContainerTrackProbe/rnnoise/include"
+          mkdir -p build-track/rnnoise-objects
+          RNNOISE_SOURCES=(
+            celt_lpc.c
+            denoise.c
+            kiss_fft.c
+            nnet.c
+            nnet_default.c
+            parse_lpcnet_weights.c
+            pitch.c
+            rnn.c
+            rnnoise_tables.c
+          )
+          for source in "${RNNOISE_SOURCES[@]}"; do
+            object="build-track/rnnoise-objects/${source%.c}.o"
+            xcrun --sdk iphoneos clang \
+              -target arm64-apple-ios15.0 \
+              -isysroot "$SDK_PATH" \
+              -O3 -fPIC -DRNNOISE_BUILD=1 \
+              -I"$RN_INCLUDE" -I"$RN_SRC" -I"$RNNOISE_MODEL_DIR" \
+              -c "$RN_SRC/$source" -o "$object"
+          done
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -O3 -fPIC -DRNNOISE_BUILD=1 \
+            -I"$RN_INCLUDE" -I"$RN_SRC" -I"$RNNOISE_MODEL_DIR" \
+            -c "$RNNOISE_MODEL_C" \
+            -o build-track/rnnoise-objects/rnnoise_data.o
+
+      - name: Build new pitch engine for iOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang++ \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -std=c++11 -O3 -fPIC \
+            -DSIGNALSMITH_USE_ACCELERATE \
+            -ILiveContainerTrackProbe/third_party \
+            -c LiveContainerTrackProbe/VoicePitchEngine.cpp \
+            -o build-track/VoicePitchEngine.o
+
+      - name: Build Objective-C tweak and link RNNoise
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -fobjc-arc -fmodules -O2 \
+            -ILiveContainerTrackProbe/rnnoise/include \
+            LiveContainerTrackProbe/DeltaAudioTrackProbe.m \
+            -c -o build-track/DeltaAudioTrackProbe.o
+
+          RNNOISE_OBJECTS=(build-track/rnnoise-objects/*.o)
+          xcrun --sdk iphoneos clang++ \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -dynamiclib \
+            build-track/DeltaAudioTrackProbe.o \
+            build-track/VoicePitchEngine.o \
+            build-track/fishhook.o \
+            "${RNNOISE_OBJECTS[@]}" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework AVFAudio \
+            -framework AudioToolbox \
+            -framework Accelerate \
+            -lm \
+            -o build-track/DeltaAudioTrackProbe.dylib
+          file build-track/DeltaAudioTrackProbe.dylib
+          xcrun --sdk iphoneos lipo -info build-track/DeltaAudioTrackProbe.dylib
+
+      - name: Package tweak
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package-track
+          cp build-track/DeltaAudioTrackProbe.dylib package-track/
+          mkdir -p dist
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-CaptureGuard-v9.dylib
+          cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
+          cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
+          cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
+          cat > package-track/README.txt <<'EOF'
+          DEEP VOICE CAPTURE GUARD v9 (EXPERIMENTAL)
+
+          CAPTURE ROUTE GUARD (EXPERIMENTAL)
+          The render hook always calls Apple's original AudioUnitRender exactly once.
+          It only mutates bus 1 after validating the exact AudioUnit instance as
+          RemoteIO or VoiceProcessingIO, observing input EnableIO on Input scope,
+          element 1, enabled=1, and observing the mic stream format on Output
+          scope, element 1, for that same instance. Bus 0 and unknown units are
+          passed through untouched. The predicate is tested in native CI. If the
+          host app configures the audio unit before the hook is installed, this
+          guard intentionally fails closed and leaves DSP bypassed.
+
+          DEFAULT MICROPHONE SAFETY
+          Loading this tweak does not initialize the pitch engine, allocate RNNoise,
+          or rebind AudioUnitRender / AudioUnitSetProperty.
+          Roblox microphone capture therefore remains in the original passthrough
+          path until a user explicitly enables a voice effect.
+          Every launch starts with both effects disabled, while saved slider values
+          and previous profile snapshots are retained.
+
+          ACTIVATING AN EFFECT
+          Close the Roblox microphone first.
+          Enable only one effect from the panel, then open the microphone again.
+          Hook installation and memory setup happen on the control/UI thread before
+          capture. Do not activate or change effects during an active voice session.
+          If a preparation step fails, the effect remains off and the original mic
+          path is not intentionally modified.
+
+          VOICE PITCH ENGINE
+          The old ring-buffer shifter remains removed. The Signalsmith Stretch engine
+          is retained, lazily allocated only after explicit opt-in, and configured
+          for mono signed PCM16 at 48 kHz.
+          Unsupported sample rates or render buffers larger than 4096 frames bypass
+          without modifying the original microphone samples.
+          The output is prepared in a separate fixed buffer and copied back only
+          after the full block succeeds.
+          A non-blocking concurrency guard prevents two render threads from using
+          the same STFT/RNNoise state. A real-time watchdog disables pitch processing
+          after repeated callback deadline overruns. The status report shows bypasses,
+          slow calls, maximum callback time and the reason for a safety trip.
+          The algorithmic input/output latency remains measurable; end-to-end delay
+          also depends on Roblox, iOS and the selected audio route. CI tests cover
+          synthetic signals and irregular callback sizes, not human speech quality
+          or a live iPhone/Roblox session.
+
+          NATURAL PITCH QUALITY
+          Pitch transposition uses Signalsmith's documented 8 kHz tonality limit
+          and retains its formant-compensation path. The slider is a pitch-strength
+          control, not a dry/wet blend. The usable range is capped at -3 semitones
+          because stronger changes make speech increasingly artificial.
+          Do not mix the delayed phase-vocoder output with the immediate dry mic
+          signal without a latency-matched dry delay line; doing so can create
+          comb filtering and an audible second voice.
+
+          VOICE PROCESSING AND ECHO
+          This tweak does not overwrite Roblox's AVAudioSession mode or replace its
+          audio unit. AVAudioSessionModeVoiceChat alone does not guarantee AEC:
+          Apple documents that voice-specific processing requires Voice Processing
+          I/O or AVAudioEngine voice processing. The report only inspects whether
+          VoiceProcessingIO is present and whether its bypass/AGC properties can
+          be read. It does not prove the AEC algorithm is active in every route.
+          WebRTC AEC also needs the synchronized far-end render reference; this
+          tweak does not own that stream, so it does not inject a second AEC.
+
+          NOISE CLEANUP
+          RNNoise is independently opt-in and allocated only when requested.
+          It requires 480-sample frames at 48 kHz. The current callback adapter
+          processes only callbacks whose frame count is a multiple of 480; other
+          callback sizes are skipped and counted in the diagnostic report. Stateful
+          480-sample buffering is still a separate future change and must be tested
+          for latency before activation.
+          Keep it off for the first pitch-engine test. No local AGC is added.
+
+          CHARACTER VOICES
+          No voice-conversion model is bundled. The character tab reports that honestly.
+
+          PRIVACY AND REMOVAL
+          No microphone audio is recorded or saved. Processing uses in-memory buffers.
+          To remove the tweak, delete its Dylib or unassign the Tweaks folder in
+          LiveContainer.
+
+          LICENSES
+          RNNoise (Xiph), fishhook (Meta), Signalsmith Stretch and Signalsmith Linear
+          license notices are included with the package and source.
+          EOF
+          cd package-track
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib"
+          xcrun --sdk iphoneos lipo -verify_arch arm64 "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib"
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeepVoice-CaptureGuard-v9
+          path: |
+            dist/DeepVoice-CaptureGuard-v9.dylib
+            dist/DeepVoice-CaptureGuard-v9-Install.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
