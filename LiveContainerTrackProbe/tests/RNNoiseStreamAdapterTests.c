@@ -151,15 +151,19 @@ int main(void) {
      * sample cadence stable rather than emitting stale/uninitialized memory.
      */
     DVA_RNNoiseStreamInit(&stream);
-    int16_t failureInput[960];
-    int16_t failureOutput[960];
-    for (uint32_t i = 0; i < 960; ++i) failureInput[i] = input_sample(i + 18000u);
-    DVA_RNNoiseStreamProcess(&stream, failureInput, 960,
+    int16_t failureInput[1440];
+    int16_t failureOutput[1440];
+    for (uint32_t i = 0; i < 1440; ++i) failureInput[i] = input_sample(i + 18000u);
+    DVA_RNNoiseStreamProcess(&stream, failureInput, 1440,
                              processor_failure, NULL);
     memcpy(failureOutput, failureInput, sizeof(failureOutput));
-    for (uint32_t i = 0; i < 480; ++i) assert(failureOutput[i] == 0);
-    for (uint32_t i = 480; i < 960; ++i) {
-        assert(failureOutput[i] == input_sample(i - 480u + 18000u));
+    for (uint32_t i = 0; i < DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES; ++i) {
+        assert(failureOutput[i] == 0);
+    }
+    for (uint32_t i = DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES;
+         i < 1440u; ++i) {
+        assert(failureOutput[i] ==
+               input_sample(i - DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES + 18000u));
     }
     assert(stream.queueOverflows == 0 && stream.queueUnderflows == 0);
 
