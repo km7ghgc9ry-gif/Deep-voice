@@ -1,34 +1,14 @@
-# Deep Voice for iOS
+# Deep Voice | iOS voice processing
 
-Experimental ARM64 audio-processing tweak for testing microphone capture in Roblox/Delta through LiveContainer.
+Experimental ARM64 Dylib for microphone processing inside Delta/LiveContainer.
 
-## Current status
+## v13 Mixer
+Dedicated Mixer tab with input gain (50–200%), three-band Bass/Mid/Treble EQ (-6 to +6 dB), compressor strength, soft gate, output gain (50–200%), and soft peak limiter (-12 to -1 dB ceiling). Defaults are neutral. Parameter values persist, but the mixer is disabled at every launch. No reverb, echo, delay, chorus, or room simulation is included.
 
-**v12 Element Fix is experimental and not yet validated on an iPhone.** It corrects the VoiceProcessingIO microphone-property element: bypass and AGC reads now use global scope, element 1, matching WebRTC's iOS input-bus usage. The hook also observes changes to the bypass property on element 1. In earlier builds, these properties were read/observed at element 0, which did not match WebRTC's source implementation.
+## Capture safety
+The v12 VoiceProcessingIO capture guard is retained. DSP is still restricted to the same validated VPIO microphone capture instance. RemoteIO, playback bus 0, bypassed VPIO, and unknown routes remain unchanged. The tweak does not replace Roblox's audio session, native AGC, or system echo cancellation.
 
-DSP is allowed only for the exact VoiceProcessingIO instance whose microphone input is enabled, whose capture stream format has been observed, and whose bypass property read at input element 1 is confirmed as 0. RemoteIO, playback bus 0, bypassed voice processing, and unverified units remain untouched.
+## Tests and limits
+Native DSP tests cover unity, input gain, all EQ bands, compression, soft gate, and peak limiting. The real-time mixer uses fixed state and avoids allocation, locks, Objective-C calls, and I/O in the render callback. CI does not certify subjective speech quality or live Roblox stability on iPhone. Keep the known-good v12 Dylib for rollback and test the mixer alone first.
 
-The report now includes OSStatus results for both bypass and AGC property reads, so an unavailable property is distinguishable from a successful read showing enabled/disabled state.
-
-## Build
-
-A push to main builds an iOS arm64 dynamic library, runs native pitch and capture-guard tests including the input-element invariant, verifies Mach-O architecture, and uploads:
-
-- DeepVoice-ElementFix-v12.dylib
-- DeepVoice-ElementFix-v12-Install.zip
-- SHA256SUMS.txt
-
-The Dylib is not an IPA and is not code-signed for a particular injection host.
-
-## Important limits
-
-- CI validates compilation and synthetic tests. It cannot certify behavior on iPhone 12 Pro, Roblox Voice Chat, or LiveContainer.
-- Start with pitch off and cleanup off. First test one effect with the microphone closed before activation.
-- RNNoise currently processes only supported 480-sample frame groupings; unsupported callback sizes are counted and skipped.
-- WebRTC AEC requires a synchronized far-end render reference; this tweak does not own that stream and does not inject a second AEC.
-- No character-voice conversion model is bundled. Pitch shifting alone does not provide full voice conversion.
-- Do not use this experimental build in an active voice session until the real-device test has passed.
-
-## Public-repository safety
-
-Never add signing certificates, .p12 files, provisioning profiles, passwords, API keys, or personal logs to this repository. The build does not require signing secrets.
+The package is a Dylib, not an IPA, and contains no signing certificate. Do not commit certificates, P12 files, passwords, or API keys to this public repository.

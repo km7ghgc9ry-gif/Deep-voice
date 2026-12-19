@@ -9,6 +9,7 @@
 #include "rnnoise.h"
 #include "VoicePitchEngine.h"
 #include "CaptureRouteGuard.h"
+#include "VoiceMixerDSP.h"
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -23,6 +24,9 @@
 - (void)toggleMinimize:(UIButton *)sender;
 - (void)togglePitch:(UIButton *)sender;
 - (void)toggleAutoClean:(UIButton *)sender;
+- (void)toggleMixer:(UIButton *)sender;
+- (void)mixerSliderChanged:(UISlider *)sender;
+- (void)resetMixer:(UIButton *)sender;
 - (void)sliderChanged:(UISlider *)sender;
 - (void)selectPreset:(UIButton *)sender;
 - (void)copyReport:(UIButton *)sender;
@@ -39,12 +43,17 @@ static UIButton *DVACloseButton;
 static UIButton *DVAPitchButton;
 static UIButton *DVAAutoButton;
 static UIScrollView *DVAControlScroll;
+static UIScrollView *DVAMixerScroll;
 static UIScrollView *DVACharacterScroll;
 static UIButton *DVASettingsTabButton;
+static UIButton *DVAMixerTabButton;
 static UIButton *DVACharactersTabButton;
-static BOOL DVACharactersTabSelected = NO;
+static BOOL DVACharactersTabSelected=NO,DVAMixerTabSelected=NO;
 static UILabel *DVAValueLabels[6];
 static UISlider *DVASliders[6];
+static UILabel *DVAMixerValueLabels[8];
+static UISlider *DVAMixerSliders[8];
+static UIButton *DVAMixerEnableButton,*DVAMixerResetButton;
 static UIButton *DVAPresetButtons[5];
 static NSTimer *DVATimer;
 static BOOL DVAMinimized = NO;
@@ -121,6 +130,12 @@ static _Atomic(uint32_t) DVA_OutputGainX1000 = 1000;
 static _Atomic(uint32_t) DVA_WarmthX1000 = 250;
 static _Atomic(uint32_t) DVA_CompressorX1000 = 350;
 static _Atomic(uint32_t) DVA_NoiseGateX1000 = 0;
+static _Atomic(int) DVA_MixerEnabled=0;
+static _Atomic(uint32_t) DVA_MixerInputGainX1000=1000,DVA_MixerBassGainX1000=1000,DVA_MixerMidGainX1000=1000,DVA_MixerTrebleGainX1000=1000;
+static _Atomic(uint32_t) DVA_MixerCompressorX1000=0,DVA_MixerGateX1000=0,DVA_MixerOutputGainX1000=1000,DVA_MixerLimiterCeilingX10000=8913;
+static DVA_MixerDSPState DVA_MixerState={0};
+static uintptr_t DVA_MixerAudioUnit=0;
+static _Atomic(uint64_t) DVA_MixerProcessedBuffers=0,DVA_MixerProcessedFrames=0,DVA_MixerLimitedSamples=0;
 static _Atomic(uint64_t) DVA_DSPClippedSamples = 0;
 static _Atomic(uint64_t) DVA_GateAttenuatedFrames = 0;
 static _Atomic(uint64_t) DVA_DeepVoiceProcessedBuffers = 0;
@@ -154,9 +169,11 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
     const int autoClean =
         atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
+    const int mixerEnabled =
+        atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
 
     if (status != noErr || outputBus != 1 || !ioData ||
-        (!deepEnabled && !autoClean)) return;
+        (!deepEnabled && !autoClean && !mixerEnabled)) return;
 
     uintptr_t configuredUnit =
         atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
@@ -325,6 +342,26 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
     // before capture, uses fixed buffers, and bypasses unsupported formats safely.
     if (deepEnabled) {
         DVA_PitchEngineProcessPCM16(samples, numberFrames, streamSampleRate);
+    }
+
+    if (mixerEnabled) {
+        if (DVA_MixerAudioUnit != (uintptr_t)unit) {
+            DVA_MixerDSPReset(&DVA_MixerState);
+            DVA_MixerAudioUnit = (uintptr_t)unit;
+        }
+        const double inputGain=(double)atomic_load_explicit(&DVA_MixerInputGainX1000,memory_order_relaxed)/1000.0;
+        const double bassGain=(double)atomic_load_explicit(&DVA_MixerBassGainX1000,memory_order_relaxed)/1000.0;
+        const double midGain=(double)atomic_load_explicit(&DVA_MixerMidGainX1000,memory_order_relaxed)/1000.0;
+        const double trebleGain=(double)atomic_load_explicit(&DVA_MixerTrebleGainX1000,memory_order_relaxed)/1000.0;
+        const double compressor=(double)atomic_load_explicit(&DVA_MixerCompressorX1000,memory_order_relaxed)/1000.0;
+        const double gate=(double)atomic_load_explicit(&DVA_MixerGateX1000,memory_order_relaxed)/1000.0;
+        const double outputGain=(double)atomic_load_explicit(&DVA_MixerOutputGainX1000,memory_order_relaxed)/1000.0;
+        const double limiter=(double)atomic_load_explicit(&DVA_MixerLimiterCeilingX10000,memory_order_relaxed)/10000.0;
+        const uint64_t limited=DVA_MixerDSPProcess(samples,numberFrames,streamSampleRate,
+            inputGain,bassGain,midGain,trebleGain,compressor,gate,outputGain,limiter,&DVA_MixerState);
+        atomic_fetch_add_explicit(&DVA_MixerProcessedBuffers,1,memory_order_relaxed);
+        atomic_fetch_add_explicit(&DVA_MixerProcessedFrames,numberFrames,memory_order_relaxed);
+        if(limited)atomic_fetch_add_explicit(&DVA_MixerLimitedSamples,limited,memory_order_relaxed);
     }
 
     atomic_fetch_add_explicit(&DVA_DeepVoiceProcessedBuffers, 1, memory_order_relaxed);
@@ -695,7 +732,9 @@ static OSStatus DVA_MonitoredAudioUnitRender(
         atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
     const int autoClean =
         atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
-    if (!deepEnabled && !autoClean) return status;
+    const int mixerEnabled =
+        atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
+    if (!deepEnabled && !autoClean && !mixerEnabled) return status;
 
     // Shared RNNoise/STFT state is single-instance. Never wait if Core Audio
     // unexpectedly invokes two capture callbacks concurrently.
@@ -1620,7 +1659,7 @@ static NSString *DVA_BuildReport(void) {
         objcClasses = DVA_ObjectiveCRuntimeReport();
     });
 
-    return [NSString stringWithFormat:
+    NSString *baseReport = [NSString stringWithFormat:
         @"معالج الصوت DELTA\n"
          "إذن الميكروفون: %@\n"
          "فئة الصوت: %@\n"
@@ -1651,6 +1690,21 @@ static NSString *DVA_BuildReport(void) {
         exportTrie,
         objcClasses
     ];
+    return [baseReport stringByAppendingFormat:
+        @"\nMixer=%@ | input=%u | bass=%u | mid=%u | treble=%u | compressor=%u | gate=%u | output=%u | ceiling=%u\n"
+         "Mixer callbacks=%llu | frames=%llu | limited samples=%llu",
+        atomic_load_explicit(&DVA_MixerEnabled,memory_order_relaxed)?@"ON":@"OFF",
+        atomic_load_explicit(&DVA_MixerInputGainX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerBassGainX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerMidGainX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerTrebleGainX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerCompressorX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerGateX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerOutputGainX1000,memory_order_relaxed),
+        atomic_load_explicit(&DVA_MixerLimiterCeilingX10000,memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&DVA_MixerProcessedBuffers,memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&DVA_MixerProcessedFrames,memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&DVA_MixerLimitedSamples,memory_order_relaxed)];
 }
 
 static UIWindow *DVA_KeyWindow(void) {
@@ -1670,10 +1724,18 @@ static UIWindow *DVA_KeyWindow(void) {
 #pragma clang diagnostic pop
 }
 
+static void DVA_UpdateMixerButton(void) {
+    if(!DVAMixerEnableButton)return;
+    const int on=atomic_load_explicit(&DVA_MixerEnabled,memory_order_relaxed);
+    [DVAMixerEnableButton setTitle:(on?@"المكسر يعمل ✓":@"تشغيل المكسر") forState:UIControlStateNormal];
+    [DVAMixerEnableButton setTitleColor:(on?UIColor.systemGreenColor:UIColor.systemYellowColor) forState:UIControlStateNormal];
+}
 static void DVA_Update(void) {
     if (!DVAInfoLabel || !DVARootPanel || DVARootPanel.hidden || DVAMinimized) return;
     int enabled = atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
     int autoClean = atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
+    int mixerEnabled = atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
+    DVA_UpdateMixerButton();
     if (DVA_PitchEngineIsTripped() && enabled) {
         enabled = 0;
         atomic_store_explicit(&DVA_DeepVoiceEnabled, 0, memory_order_relaxed);
@@ -1708,9 +1770,10 @@ static void DVA_Update(void) {
             DVAInfoLabel.text = @"VoiceProcessingIO مرصودة؛ بانتظار اكتمال تعريف مدخل المايك";
         }
     } else {
-        DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@  |  تعديل الطبقة %@  |  %llu | %dms",
+        DVAInfoLabel.text = [NSString stringWithFormat:@"تنقية %@ | طبقة %@ | مكسر %@ | %llu | %dms",
                              autoClean ? @"تعمل" : @"متوقفة",
                              enabled ? @"يعمل" : @"متوقف",
+                             mixerEnabled ? @"يعمل" : @"متوقف",
                              (unsigned long long)processed,
                              latencyMs];
     }
@@ -1729,18 +1792,10 @@ static UIButton *DVA_Button(NSString *title, CGRect frame, UIColor *color, CGFlo
 }
 
 static void DVA_UpdateTabButtons(void) {
-    if (DVASettingsTabButton) {
-        [DVASettingsTabButton setTitleColor:(DVACharactersTabSelected ? UIColor.whiteColor : UIColor.systemTealColor)
-                                   forState:UIControlStateNormal];
-        DVASettingsTabButton.backgroundColor = [UIColor colorWithWhite:1.0
-                                                                  alpha:(DVACharactersTabSelected ? 0.06 : 0.18)];
-    }
-    if (DVACharactersTabButton) {
-        [DVACharactersTabButton setTitleColor:(DVACharactersTabSelected ? UIColor.systemTealColor : UIColor.whiteColor)
-                                      forState:UIControlStateNormal];
-        DVACharactersTabButton.backgroundColor = [UIColor colorWithWhite:1.0
-                                                                   alpha:(DVACharactersTabSelected ? 0.18 : 0.06)];
-    }
+    const BOOL settingsOn=!DVACharactersTabSelected&&!DVAMixerTabSelected;
+    if(DVASettingsTabButton){[DVASettingsTabButton setTitleColor:(settingsOn?UIColor.systemTealColor:UIColor.whiteColor) forState:UIControlStateNormal];DVASettingsTabButton.backgroundColor=[UIColor colorWithWhite:1 alpha:(settingsOn?.18:.06)];}
+    if(DVAMixerTabButton){[DVAMixerTabButton setTitleColor:(DVAMixerTabSelected?UIColor.systemTealColor:UIColor.whiteColor) forState:UIControlStateNormal];DVAMixerTabButton.backgroundColor=[UIColor colorWithWhite:1 alpha:(DVAMixerTabSelected?.18:.06)];}
+    if(DVACharactersTabButton){[DVACharactersTabButton setTitleColor:(DVACharactersTabSelected?UIColor.systemTealColor:UIColor.whiteColor) forState:UIControlStateNormal];DVACharactersTabButton.backgroundColor=[UIColor colorWithWhite:1 alpha:(DVACharactersTabSelected?.18:.06)];}
 }
 
 static float DVA_ClampSlider(float value, float minimum, float maximum) {
@@ -1836,6 +1891,53 @@ static UISlider *DVA_CreateSliderRow(UIScrollView *scroll,
     return slider;
 }
 
+static UISlider *DVA_CreateMixerSliderRow(UIScrollView *scroll,NSUInteger i,NSString *title,float min,float max,float initial,CGFloat y){
+ UILabel *label=[[UILabel alloc]initWithFrame:CGRectMake(12,y,scroll.bounds.size.width-24,18)];
+ label.text=title;label.textColor=UIColor.whiteColor;label.textAlignment=NSTextAlignmentRight;
+ label.font=[UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];[scroll addSubview:label];DVAMixerValueLabels[i]=label;
+ UISlider *slider=[[UISlider alloc]initWithFrame:CGRectMake(10,y+17,scroll.bounds.size.width-20,25)];
+ slider.minimumValue=min;slider.maximumValue=max;slider.value=initial;slider.tag=(NSInteger)i;
+ slider.minimumTrackTintColor=UIColor.systemTealColor;slider.maximumTrackTintColor=[UIColor colorWithWhite:.5 alpha:.7];
+ [slider addTarget:[DVAActionTarget sharedTarget] action:@selector(mixerSliderChanged:) forControlEvents:UIControlEventValueChanged];
+ [scroll addSubview:slider];DVAMixerSliders[i]=slider;return slider;
+}
+static void DVA_ApplyMixerValues(float ip,float bdb,float mdb,float tdb,float comp,float gate,float op,float ldb){
+ ip=DVA_ClampSlider(ip,50,200);bdb=DVA_ClampSlider(bdb,-6,6);mdb=DVA_ClampSlider(mdb,-6,6);tdb=DVA_ClampSlider(tdb,-6,6);
+ comp=DVA_ClampSlider(comp,0,100);gate=DVA_ClampSlider(gate,0,100);op=DVA_ClampSlider(op,50,200);ldb=DVA_ClampSlider(ldb,-12,-1);
+ const double in=ip/100.0,b=pow(10,(double)bdb/20.0),m=pow(10,(double)mdb/20.0),t=pow(10,(double)tdb/20.0),out=op/100.0,lim=pow(10,(double)ldb/20.0);
+ atomic_store_explicit(&DVA_MixerInputGainX1000,(uint32_t)lrint(in*1000),memory_order_release);
+ atomic_store_explicit(&DVA_MixerBassGainX1000,(uint32_t)lrint(b*1000),memory_order_release);
+ atomic_store_explicit(&DVA_MixerMidGainX1000,(uint32_t)lrint(m*1000),memory_order_release);
+ atomic_store_explicit(&DVA_MixerTrebleGainX1000,(uint32_t)lrint(t*1000),memory_order_release);
+ atomic_store_explicit(&DVA_MixerCompressorX1000,(uint32_t)lrint(comp*10),memory_order_release);
+ atomic_store_explicit(&DVA_MixerGateX1000,(uint32_t)lrint(gate*10),memory_order_release);
+ atomic_store_explicit(&DVA_MixerOutputGainX1000,(uint32_t)lrint(out*1000),memory_order_release);
+ atomic_store_explicit(&DVA_MixerLimiterCeilingX10000,(uint32_t)lrint(lim*10000),memory_order_release);
+ float v[8]={ip,bdb,mdb,tdb,comp,gate,op,ldb};
+ NSArray<NSString*> *txt=@[
+ [NSString stringWithFormat:@"تضخيم المدخل: %.0f%%",v[0]],[NSString stringWithFormat:@"Bass: %+.1f dB",v[1]],
+ [NSString stringWithFormat:@"Mid: %+.1f dB",v[2]],[NSString stringWithFormat:@"Treble: %+.1f dB",v[3]],
+ [NSString stringWithFormat:@"Compressor: %.0f%%",v[4]],[NSString stringWithFormat:@"Gate: %.0f%%",v[5]],
+ [NSString stringWithFormat:@"مستوى الخرج: %.0f%%",v[6]],[NSString stringWithFormat:@"Limiter: %.1f dB",v[7]]];
+ for(NSUInteger i=0;i<8;i++){if(DVAMixerSliders[i])DVAMixerSliders[i].value=v[i];if(DVAMixerValueLabels[i])DVAMixerValueLabels[i].text=txt[i];}
+ NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+ [d setFloat:ip forKey:@"DVA.Mixer.InputGain"];[d setFloat:bdb forKey:@"DVA.Mixer.BassDB"];
+ [d setFloat:mdb forKey:@"DVA.Mixer.MidDB"];[d setFloat:tdb forKey:@"DVA.Mixer.TrebleDB"];
+ [d setFloat:comp forKey:@"DVA.Mixer.Compressor"];[d setFloat:gate forKey:@"DVA.Mixer.Gate"];
+ [d setFloat:op forKey:@"DVA.Mixer.Output"];[d setFloat:ldb forKey:@"DVA.Mixer.LimiterDB"];
+}
+static void DVA_LoadMixerSettings(void){
+ NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+ float ip=[d objectForKey:@"DVA.Mixer.InputGain"]?[d floatForKey:@"DVA.Mixer.InputGain"]:100;
+ float b=[d objectForKey:@"DVA.Mixer.BassDB"]?[d floatForKey:@"DVA.Mixer.BassDB"]:0;
+ float m=[d objectForKey:@"DVA.Mixer.MidDB"]?[d floatForKey:@"DVA.Mixer.MidDB"]:0;
+ float t=[d objectForKey:@"DVA.Mixer.TrebleDB"]?[d floatForKey:@"DVA.Mixer.TrebleDB"]:0;
+ float c=[d objectForKey:@"DVA.Mixer.Compressor"]?[d floatForKey:@"DVA.Mixer.Compressor"]:0;
+ float g=[d objectForKey:@"DVA.Mixer.Gate"]?[d floatForKey:@"DVA.Mixer.Gate"]:0;
+ float o=[d objectForKey:@"DVA.Mixer.Output"]?[d floatForKey:@"DVA.Mixer.Output"]:100;
+ float l=[d objectForKey:@"DVA.Mixer.LimiterDB"]?[d floatForKey:@"DVA.Mixer.LimiterDB"]:-1;
+ DVA_ApplyMixerValues(ip,b,m,t,c,g,o,l);atomic_store_explicit(&DVA_MixerEnabled,0,memory_order_release);
+}
 static void DVA_LoadControlSettings(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL enabled = [defaults objectForKey:@"DVA.DeepVoice.Enabled"]
@@ -2108,7 +2210,7 @@ static void DVA_SetMinimized(BOOL minimized, BOOL animated) {
     if (!DVARootPanel) return;
     DVAMinimized = minimized;
 
-    CGFloat targetHeight = minimized ? 36.0 : 292.0;
+    CGFloat targetHeight = minimized ? 36.0 : 360.0;
     CGRect frame = DVARootPanel.frame;
     frame.size.height = targetHeight;
 
@@ -2116,9 +2218,11 @@ static void DVA_SetMinimized(BOOL minimized, BOOL animated) {
     DVAPitchButton.hidden = minimized;
     DVAAutoButton.hidden = minimized;
     DVAInfoLabel.hidden = minimized;
-    DVAControlScroll.hidden = minimized || DVACharactersTabSelected;
+    DVAControlScroll.hidden = minimized || DVACharactersTabSelected || DVAMixerTabSelected;
+    DVAMixerScroll.hidden = minimized || !DVAMixerTabSelected;
     DVACharacterScroll.hidden = minimized || !DVACharactersTabSelected;
     if (DVASettingsTabButton) DVASettingsTabButton.hidden = minimized;
+    if (DVAMixerTabButton) DVAMixerTabButton.hidden = minimized;
     if (DVACharactersTabButton) DVACharactersTabButton.hidden = minimized;
     [DVAMinimizeButton setTitle:(minimized ? @"+" : @"−") forState:UIControlStateNormal];
     DVAMinimizeButton.accessibilityLabel = minimized ? @"Expand panel" : @"Minimize panel";
@@ -2153,12 +2257,12 @@ static void DVA_ClosePanel(void) {
     DVACloseButton = nil;
     DVAPitchButton = nil;
     DVAAutoButton = nil;
-    DVAControlScroll = nil;
-    DVACharacterScroll = nil;
-    DVASettingsTabButton = nil;
-    DVACharactersTabButton = nil;
-    for (NSUInteger i = 0; i < 6; i++) { DVAValueLabels[i] = nil; DVASliders[i] = nil; }
-    for (NSUInteger i = 0; i < 5; i++) DVAPresetButtons[i] = nil;
+    DVAControlScroll=nil;DVAMixerScroll=nil;DVACharacterScroll=nil;
+    DVASettingsTabButton=nil;DVAMixerTabButton=nil;DVACharactersTabButton=nil;
+    DVAMixerEnableButton=nil;DVAMixerResetButton=nil;
+    for(NSUInteger i=0;i<6;i++){DVAValueLabels[i]=nil;DVASliders[i]=nil;}
+    for(NSUInteger i=0;i<8;i++){DVAMixerValueLabels[i]=nil;DVAMixerSliders[i]=nil;}
+    for(NSUInteger i=0;i<5;i++)DVAPresetButtons[i]=nil;
     DVAMinimized = NO;
 }
 
@@ -2172,7 +2276,7 @@ static void DVA_ShowPanel(void) {
     if (!window) return;
 
     CGFloat width = MIN(window.bounds.size.width - 16.0, 300.0);
-    CGFloat height = 292.0;
+    CGFloat height = MIN(360.0, MAX(250.0, window.bounds.size.height - startY - window.safeAreaInsets.bottom - 8.0));
     CGFloat startY = MAX(window.safeAreaInsets.top + 10.0, 70.0);
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake((window.bounds.size.width - width) / 2.0, startY, width, height)];
@@ -2247,22 +2351,18 @@ static void DVA_ShowPanel(void) {
     info.minimumScaleFactor = 0.75;
     [panel addSubview:info];
 
-    UIButton *settingsTab = DVA_Button(@"إعدادات الصوت",
-        CGRectMake(8.0, 64.0, (width - 20.0) * 0.5, 27.0),
-        UIColor.systemTealColor, 10.0);
-    settingsTab.tag = 0;
-    [settingsTab addTarget:[DVAActionTarget sharedTarget]
-                    action:@selector(showVoiceTab:)
-          forControlEvents:UIControlEventTouchUpInside];
+    const CGFloat tabWidth=(width-28.0)/3.0;
+    UIButton *settingsTab=DVA_Button(@"إعدادات",CGRectMake(6,64,tabWidth,27),UIColor.systemTealColor,10);
+    settingsTab.tag=0;
+    [settingsTab addTarget:[DVAActionTarget sharedTarget] action:@selector(showVoiceTab:) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:settingsTab];
-
-    UIButton *charactersTab = DVA_Button(@"أصوات الشخصيات",
-        CGRectMake(12.0 + (width - 20.0) * 0.5, 64.0, (width - 20.0) * 0.5, 27.0),
-        UIColor.whiteColor, 10.0);
-    charactersTab.tag = 1;
-    [charactersTab addTarget:[DVAActionTarget sharedTarget]
-                      action:@selector(showVoiceTab:)
-            forControlEvents:UIControlEventTouchUpInside];
+    UIButton *mixerTab=DVA_Button(@"مكسر",CGRectMake(10+tabWidth,64,tabWidth,27),UIColor.whiteColor,10);
+    mixerTab.tag=1;
+    [mixerTab addTarget:[DVAActionTarget sharedTarget] action:@selector(showVoiceTab:) forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:mixerTab];
+    UIButton *charactersTab=DVA_Button(@"أصوات الشخصيات",CGRectMake(14+2*tabWidth,64,tabWidth,27),UIColor.whiteColor,9);
+    charactersTab.tag=2;
+    [charactersTab addTarget:[DVAActionTarget sharedTarget] action:@selector(showVoiceTab:) forControlEvents:UIControlEventTouchUpInside];
     [panel addSubview:charactersTab];
 
     CGRect contentFrame = CGRectMake(5.0, 96.0, width - 10.0, height - 102.0);
@@ -2278,6 +2378,27 @@ static void DVA_ShowPanel(void) {
     characters.showsVerticalScrollIndicator = YES;
     [panel addSubview:characters];
 
+    UIScrollView *mixer=[[UIScrollView alloc]initWithFrame:contentFrame];
+    mixer.backgroundColor=UIColor.clearColor;mixer.alwaysBounceVertical=YES;mixer.showsVerticalScrollIndicator=YES;
+    [panel addSubview:mixer];
+    UILabel *mt=[[UILabel alloc]initWithFrame:CGRectMake(8,3,mixer.bounds.size.width-16,18)];
+    mt.text=@"المكسر الصوتي";mt.textColor=UIColor.whiteColor;mt.font=[UIFont boldSystemFontOfSize:11];mt.textAlignment=NSTextAlignmentRight;[mixer addSubview:mt];
+    UIButton *enable=DVA_Button(@"تشغيل المكسر",CGRectMake(8,25,(mixer.bounds.size.width-24)*.62,27),UIColor.systemYellowColor,10);
+    [enable addTarget:[DVAActionTarget sharedTarget] action:@selector(toggleMixer:) forControlEvents:UIControlEventTouchUpInside];[mixer addSubview:enable];
+    UIButton *reset=DVA_Button(@"إعادة الضبط",CGRectMake(16+(mixer.bounds.size.width-24)*.62,25,(mixer.bounds.size.width-24)*.38,27),UIColor.whiteColor,10);
+    [reset addTarget:[DVAActionTarget sharedTarget] action:@selector(resetMixer:) forControlEvents:UIControlEventTouchUpInside];[mixer addSubview:reset];
+    UILabel *note=[[UILabel alloc]initWithFrame:CGRectMake(8,54,mixer.bounds.size.width-16,25)];
+    note.text=@"Input • EQ • Compressor • Gate • Limiter ناعم | بلا صدى";note.textColor=[UIColor colorWithWhite:.78 alpha:1];
+    note.font=[UIFont systemFontOfSize:8.5];note.textAlignment=NSTextAlignmentRight;note.adjustsFontSizeToFitWidth=YES;note.minimumScaleFactor=.75;[mixer addSubview:note];
+    DVA_CreateMixerSliderRow(mixer,0,@"تضخيم المايك (Input Gain)",50,200,100,82);
+    DVA_CreateMixerSliderRow(mixer,1,@"الجهير Bass",-6,6,0,126);
+    DVA_CreateMixerSliderRow(mixer,2,@"الوسط Mid",-6,6,0,170);
+    DVA_CreateMixerSliderRow(mixer,3,@"الحدة Treble",-6,6,0,214);
+    DVA_CreateMixerSliderRow(mixer,4,@"ضغط الصوت Compressor",0,100,0,258);
+    DVA_CreateMixerSliderRow(mixer,5,@"بوابة الضوضاء Gate",0,100,0,302);
+    DVA_CreateMixerSliderRow(mixer,6,@"مستوى الخرج Output",50,200,100,346);
+    DVA_CreateMixerSliderRow(mixer,7,@"سقف الحماية Limiter",-12,-1,-1,390);
+    mixer.contentSize=CGSizeMake(mixer.bounds.size.width,438);
     UILabel *catalogueTitle = [[UILabel alloc] initWithFrame:
         CGRectMake(8.0, 4.0, characters.bounds.size.width - 16.0, 22.0)];
     catalogueTitle.text = @"أصوات الشخصيات";
@@ -2346,24 +2467,19 @@ static void DVA_ShowPanel(void) {
         DVAPresetButtons[i] = preset;
     }
 
-    DVA_CreateSliderRow(controls, 0, @"خفض الطبقة", -3.0f, 2.0f, 0.0f, 62.0);
-    DVA_CreateSliderRow(controls, 1, @"قوة خفض الطبقة", 0.0f, 100.0f, 0.0f, 106.0);
-    DVA_CreateSliderRow(controls, 2, @"دفء الصوت", 0.0f, 100.0f, 0.0f, 150.0);
-    DVA_CreateSliderRow(controls, 3, @"مستوى الصوت", 50.0f, 150.0f, 100.0f, 194.0);
-    DVA_CreateSliderRow(controls, 4, @"ضغط الصوت", 0.0f, 100.0f, 0.0f, 238.0);
-    DVA_CreateSliderRow(controls, 5, @"خفض الضجيج بين الكلام", 0.0f, 100.0f, 0.0f, 282.0);
-    controls.contentSize = CGSizeMake(controls.bounds.size.width, 330.0);
-
-    DVA_LoadControlSettings();
-    DVASettingsTabButton = settingsTab;
-    DVACharactersTabButton = charactersTab;
-    DVAControlScroll = controls;
-    DVACharacterScroll = characters;
-    DVACharactersTabSelected = [[NSUserDefaults standardUserDefaults]
-        boolForKey:@"DVA.SelectedTab.Characters"];
+    DVA_CreateSliderRow(controls,0,@"خفض الطبقة",-3,2,0,62);
+    DVA_CreateSliderRow(controls,1,@"قوة خفض الطبقة",0,100,0,106);
+    controls.contentSize=CGSizeMake(controls.bounds.size.width,154);
+    DVA_LoadControlSettings();DVA_LoadMixerSettings();
+    DVASettingsTabButton=settingsTab;DVAMixerTabButton=mixerTab;DVACharactersTabButton=charactersTab;
+    DVAControlScroll=controls;DVAMixerScroll=mixer;DVACharacterScroll=characters;
+    DVAMixerEnableButton=enable;DVAMixerResetButton=reset;
+    NSUserDefaults *tabD=[NSUserDefaults standardUserDefaults];
+    DVACharactersTabSelected=[tabD boolForKey:@"DVA.SelectedTab.Characters"];
+    DVAMixerTabSelected=!DVACharactersTabSelected&&[tabD boolForKey:@"DVA.SelectedTab.Mixer"];
     DVA_UpdateTabButtons();
-    controls.hidden = DVACharactersTabSelected;
-    characters.hidden = !DVACharactersTabSelected;
+    controls.hidden=DVACharactersTabSelected||DVAMixerTabSelected;
+    mixer.hidden=!DVAMixerTabSelected;characters.hidden=!DVACharactersTabSelected;
 
     BOOL legacyProfileAvailable = [profileDefaults objectForKey:@"DVA.LegacyV3.Pitch"] != nil ||
         [profileDefaults objectForKey:@"DVA.LegacyV7.Pitch"] != nil ||
@@ -2392,6 +2508,7 @@ static void DVA_ShowPanel(void) {
     [window addSubview:panel];
     [window bringSubviewToFront:panel];
 
+    DVA_UpdateMixerButton();
     DVA_Update();
     DVATimer = [NSTimer scheduledTimerWithTimeInterval:1.5
                                                 target:[DVAActionTarget sharedTarget]
@@ -2458,15 +2575,21 @@ static void DVA_ShowPanel(void) {
     });
 }
 - (void)sliderChanged:(UISlider *)sender {
-    float pitch = DVASliders[0] ? DVASliders[0].value : -2.6f;
-    float mix = DVASliders[1] ? DVASliders[1].value : 100.0f;
-    float warmth = DVASliders[2] ? DVASliders[2].value : 25.0f;
-    float output = DVASliders[3] ? DVASliders[3].value : 100.0f;
-    float compressor = DVASliders[4] ? DVASliders[4].value : 35.0f;
-    float gate = DVASliders[5] ? DVASliders[5].value : 0.0f;
-    DVA_ApplySliderValues(pitch, mix, warmth, output, compressor, gate);
-    DVA_Update();
+    float pitch=DVASliders[0]?DVASliders[0].value:0,mix=DVASliders[1]?DVASliders[1].value:0;
+    float warmth=DVASliders[2]?DVASliders[2].value:0,output=DVASliders[3]?DVASliders[3].value:100;
+    float compressor=DVASliders[4]?DVASliders[4].value:0,gate=DVASliders[5]?DVASliders[5].value:0;
+    DVA_ApplySliderValues(pitch,mix,warmth,output,compressor,gate);DVA_Update();
 }
+- (void)toggleMixer:(UIButton *)sender {
+    int was=atomic_load_explicit(&DVA_MixerEnabled,memory_order_relaxed),on=was?0:1;
+    if(on&&!DVA_PrepareAudioEffect(NO,NO)){if(DVAInfoLabel)DVAInfoLabel.text=@"تعذر تجهيز مراقبة الصوت؛ بقي المكسر متوقفاً.";return;}
+    atomic_store_explicit(&DVA_MixerEnabled,on,memory_order_release);DVA_UpdateMixerButton();DVA_Update();
+}
+- (void)mixerSliderChanged:(UISlider *)sender {
+    float v[8]={100,0,0,0,0,0,100,-1};for(NSUInteger i=0;i<8;i++)if(DVAMixerSliders[i])v[i]=DVAMixerSliders[i].value;
+    DVA_ApplyMixerValues(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);DVA_Update();
+}
+- (void)resetMixer:(UIButton *)sender {DVA_ApplyMixerValues(100,0,0,0,0,0,100,-1);DVA_Update();}
 - (void)selectPreset:(UIButton *)sender {
     if (!DVA_SetPreset((NSUInteger)sender.tag)) {
         DVAInfoLabel.text = @"تعذر تجهيز المؤثر؛ لم يتم تشغيله.";
@@ -2475,14 +2598,12 @@ static void DVA_ShowPanel(void) {
     DVA_Update();
 }
 - (void)showVoiceTab:(UIButton *)sender {
-    DVACharactersTabSelected = (sender.tag == 1);
-    [[NSUserDefaults standardUserDefaults] setBool:DVACharactersTabSelected
-                                            forKey:@"DVA.SelectedTab.Characters"];
-    if (!DVAMinimized) {
-        DVAControlScroll.hidden = DVACharactersTabSelected;
-        DVACharacterScroll.hidden = !DVACharactersTabSelected;
-    }
-    DVA_UpdateTabButtons();
+    DVACharactersTabSelected=(sender.tag==2);DVAMixerTabSelected=(sender.tag==1);
+    NSUserDefaults *d=[NSUserDefaults standardUserDefaults];
+    [d setBool:DVACharactersTabSelected forKey:@"DVA.SelectedTab.Characters"];
+    [d setBool:DVAMixerTabSelected forKey:@"DVA.SelectedTab.Mixer"];
+    if(!DVAMinimized){DVAControlScroll.hidden=DVACharactersTabSelected||DVAMixerTabSelected;DVAMixerScroll.hidden=!DVAMixerTabSelected;DVACharacterScroll.hidden=!DVACharactersTabSelected;}
+    DVA_UpdateTabButtons();DVA_UpdateMixerButton();
 }
 - (void)movePanel:(UIPanGestureRecognizer *)gesture {
     UIView *panel = gesture.view.superview.superview;
