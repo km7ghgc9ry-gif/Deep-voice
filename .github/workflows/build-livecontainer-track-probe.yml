@@ -1,4 +1,4 @@
-name: Build Deep Voice Mixer v16
+name: Build Deep Voice Mixer v17
 
 on:
   push:
@@ -200,12 +200,12 @@ jobs:
           mkdir -p package-track
           cp build-track/DeltaAudioTrackProbe.dylib package-track/
           mkdir -p dist
-          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v16.dylib
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v17.dylib
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
           cat > package-track/README.txt <<'EOF'
-          DEEP VOICE MIXER v16 (EXPERIMENTAL)
+          DEEP VOICE MIXER v17 (EXPERIMENTAL)
 
           CAPTURE ROUTE GUARD (STRICT, EXPERIMENTAL)
           The render hook always calls Apple's original AudioUnitRender exactly once.
@@ -327,19 +327,19 @@ jobs:
           license notices are included with the package and source.
           EOF
           cd package-track
-          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v16-Install.zip" .
-          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v16-Install.zip" "$GITHUB_WORKSPACE/dist/"
-          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib"
-          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib" -verify_arch arm64
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v17-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v17-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib" -verify_arch arm64
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DeepVoice-Mixer-v16
+          name: DeepVoice-Mixer-v17
           path: |
-            dist/DeepVoice-Mixer-v16.dylib
-            dist/DeepVoice-Mixer-v16-Install.zip
+            dist/DeepVoice-Mixer-v17.dylib
+            dist/DeepVoice-Mixer-v17-Install.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
