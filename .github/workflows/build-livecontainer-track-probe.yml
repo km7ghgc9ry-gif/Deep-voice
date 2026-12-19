@@ -68,6 +68,12 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 ./build-track/rnnoise-stream-tests
 
 
+      - name: Verify RNNoise model and audio-session thread boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 LiveContainerTrackProbe/tests/RNNoiseRealtimeBoundaryTests.py
+
       - name: Build fishhook C object
         shell: bash
         run: |
