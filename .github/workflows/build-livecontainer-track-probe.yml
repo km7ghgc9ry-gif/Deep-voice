@@ -1,4 +1,4 @@
-name: Build Deep Voice Mixer v15
+name: Build Deep Voice Mixer v16
 
 on:
   push:
@@ -55,6 +55,18 @@ jobs:
           set -euo pipefail
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -ILiveContainerTrackProbe LiveContainerTrackProbe/tests/VoiceMixerDSPTests.c -lm -o build-track/voice-mixer-tests
           ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-mixer-tests
+
+      - name: Test RNNoise streaming adapter across irregular callback sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -ILiveContainerTrackProbe \
+            LiveContainerTrackProbe/tests/RNNoiseStreamAdapterTests.c \
+            -o build-track/rnnoise-stream-tests
+          ASAN_OPTIONS=detect_leaks=0 ./build-track/rnnoise-stream-tests
+
 
       - name: Build fishhook C object
         shell: bash
@@ -181,7 +193,7 @@ jobs:
           mkdir -p package-track
           cp build-track/DeltaAudioTrackProbe.dylib package-track/
           mkdir -p dist
-          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v15.dylib
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v16.dylib
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
@@ -269,13 +281,18 @@ jobs:
           is eliminated in every Roblox/iOS route.
 
           NOISE CLEANUP
-          RNNoise is independently opt-in and allocated only when requested.
-          It requires 480-sample frames at 48 kHz. The current callback adapter
-          processes only callbacks whose frame count is a multiple of 480; other
-          callback sizes are skipped and counted in the diagnostic report. Stateful
-          480-sample buffering is still a separate future change and must be tested
-          for latency before activation.
-          Keep it off for the first pitch-engine test. No local AGC is added.
+          RNNoise is independently opt-in and initialized on the control thread.
+          The streaming adapter accumulates arbitrary callback sizes into exact
+          480-sample mono PCM frames at 48 kHz, preserving sample order and length.
+          RNNoise synthesis returns the preceding frame; the adapter accounts for
+          that one-frame synthesis delay plus one frame of assembly, for 960 samples
+          (20 ms) total latency at 48 kHz. The render callback uses fixed state and
+          buffers only, with no allocation or locking. Unsupported sample rates,
+          layouts and callbacks above 4096 frames bypass RNNoise safely and are
+          counted. Diagnostics expose partial callbacks, pending samples, queue
+          overflow/underflow and the expected latency. CI tests irregular callback
+          sizes and sample-for-sample alignment using a delayed frame processor.
+          Test with pitch shift and mixer off first. No local AGC is added.
 
           MIXER CONTROLS
           The dedicated Mixer tab includes microphone input gain, 3-band Bass/Mid/Treble EQ,
@@ -297,19 +314,19 @@ jobs:
           license notices are included with the package and source.
           EOF
           cd package-track
-          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v15-Install.zip" .
-          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v15-Install.zip" "$GITHUB_WORKSPACE/dist/"
-          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v15.dylib"
-          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v15.dylib" -verify_arch arm64
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v15.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v16-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v16-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib" -verify_arch arm64
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v16.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DeepVoice-Mixer-v15
+          name: DeepVoice-Mixer-v16
           path: |
-            dist/DeepVoice-Mixer-v15.dylib
-            dist/DeepVoice-Mixer-v15-Install.zip
+            dist/DeepVoice-Mixer-v16.dylib
+            dist/DeepVoice-Mixer-v16-Install.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
