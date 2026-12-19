@@ -845,6 +845,15 @@ static void DVA_PublishRemoteIOMixerIfValidated(AudioUnit unit) {
             DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 1, 0);
 
     if (eligible) {
+        const uintptr_t currentUnit =
+            atomic_load_explicit(&DVA_RemoteIOMixerUnit, memory_order_acquire);
+        if (currentUnit != address) {
+            atomic_store_explicit(&DVA_MixerProcessedBuffers, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerProcessedFrames, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerLimitedSamples, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_MixerUnsupportedFormatBuffers, 0, memory_order_relaxed);
+            atomic_store_explicit(&DVA_RemoteIOMixerRenderCalls, 0, memory_order_relaxed);
+        }
         atomic_store_explicit(&DVA_RemoteIOMixerUnit, address, memory_order_release);
         atomic_fetch_add_explicit(&DVA_RemoteIOMixerValidationCount, 1,
                                   memory_order_relaxed);
