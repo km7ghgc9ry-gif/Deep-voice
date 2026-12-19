@@ -157,13 +157,13 @@ int main(void) {
     DVA_RNNoiseStreamProcess(&stream, failureInput, 1440,
                              processor_failure, NULL);
     memcpy(failureOutput, failureInput, sizeof(failureOutput));
-    for (uint32_t i = 0; i < DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES; ++i) {
+    /* Failure fallback is a raw, frame-assembled passthrough (480 samples). */
+    for (uint32_t i = 0; i < DVA_RNNOISE_STREAM_INITIAL_DELAY; ++i) {
         assert(failureOutput[i] == 0);
     }
-    for (uint32_t i = DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES;
-         i < 1440u; ++i) {
+    for (uint32_t i = DVA_RNNOISE_STREAM_INITIAL_DELAY; i < 1440u; ++i) {
         assert(failureOutput[i] ==
-               input_sample(i - DVA_RNNOISE_STREAM_TOTAL_LATENCY_SAMPLES + 18000u));
+               input_sample(i - DVA_RNNOISE_STREAM_INITIAL_DELAY + 18000u));
     }
     assert(stream.queueOverflows == 0 && stream.queueUnderflows == 0);
 
