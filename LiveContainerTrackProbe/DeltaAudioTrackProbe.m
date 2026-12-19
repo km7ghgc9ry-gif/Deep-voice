@@ -124,6 +124,23 @@ static _Atomic(uintptr_t) DVA_VoiceProcessingUnit = 0;
 static _Atomic(uint64_t) DVA_RemoteIOConfigEvents = 0;
 static _Atomic(uint64_t) DVA_VoiceProcessingIOConfigEvents = 0;
 static _Atomic(uint64_t) DVA_OtherIOConfigEvents = 0;
+
+/* Independently verified RemoteIO microphone route for the Mixer only.
+ * Pitch and RNNoise continue to require the strict active-VPIO route above.
+ */
+static _Atomic(uintptr_t) DVA_RemoteIOMixerUnit = 0;
+static _Atomic(uintptr_t) DVA_RemoteIOInputEnabledUnit = 0;
+static _Atomic(uintptr_t) DVA_RemoteIOStreamFormatUnit = 0;
+static _Atomic(uint32_t) DVA_RemoteIOStreamFormatID = 0;
+static _Atomic(uint32_t) DVA_RemoteIOStreamFormatFlags = 0;
+static _Atomic(uint32_t) DVA_RemoteIOBytesPerFrame = 0;
+static _Atomic(uint32_t) DVA_RemoteIOChannels = 0;
+static _Atomic(uint32_t) DVA_RemoteIOBitsPerChannel = 0;
+static _Atomic(uint64_t) DVA_RemoteIOSampleRateBits = 0;
+static _Atomic(uint64_t) DVA_RemoteIOFormatCaptureCount = 0;
+static _Atomic(uint64_t) DVA_RemoteIOMixerValidationCount = 0;
+static _Atomic(uint64_t) DVA_RemoteIOMixerRenderCalls = 0;
+static _Atomic(uint64_t) DVA_RemoteIOUnsupportedFormatEvents = 0;
 static _Atomic(int) DVA_NativeAGCSetStatus = -999;
 static _Atomic(uint32_t) DVA_PitchRatioX100000 = 86000;
 static _Atomic(uint32_t) DVA_PitchStrengthX1000 = 1000;
@@ -767,9 +784,8 @@ static BOOL DVA_GetSupportedIOUnitSubtype(AudioUnit unit, uint32_t *subtypeOut) 
     }
     if (description.componentSubType == DVA_CAPTURE_SUBTYPE_REMOTE_IO) {
         atomic_fetch_add_explicit(&DVA_RemoteIOConfigEvents, 1, memory_order_relaxed);
-        // RemoteIO does not prove that an acoustic echo canceller is active.
-        // Keep observing/counting it, but never make it eligible for DSP.
-        return NO;
+        if (subtypeOut) *subtypeOut = description.componentSubType;
+        return YES; // observation only; publication below grants Mixer-only access
     }
     if (description.componentSubType != DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
         atomic_fetch_add_explicit(&DVA_OtherIOConfigEvents, 1, memory_order_relaxed);
@@ -779,6 +795,131 @@ static BOOL DVA_GetSupportedIOUnitSubtype(AudioUnit unit, uint32_t *subtypeOut) 
     atomic_fetch_add_explicit(&DVA_VoiceProcessingIOConfigEvents, 1, memory_order_relaxed);
     if (subtypeOut) *subtypeOut = description.componentSubType;
     return YES;
+}
+
+static BOOL DVA_RemoteIOMixerFormatIsSupported(UInt32 formatID,
+                                                UInt32 flags,
+                                                UInt32 bytesPerFrame,
+                                                UInt32 channels,
+                                                UInt32 bitsPerChannel,
+                                                double sampleRate) {
+    if (formatID != kAudioFormatLinearPCM || channels != 1 ||
+        !isfinite(sampleRate) || sampleRate < 8000.0 || sampleRate > 192000.0) {
+        return NO;
+    }
+    const BOOL pcm16 =
+        (flags & kAudioFormatFlagIsSignedInteger) != 0 &&
+        (flags & kAudioFormatFlagIsPacked) != 0 &&
+        (flags & kAudioFormatFlagIsBigEndian) == 0 &&
+        bitsPerChannel == 16 && bytesPerFrame == 2;
+    const BOOL float32 =
+        (flags & kAudioFormatFlagIsFloat) != 0 &&
+        (flags & kAudioFormatFlagIsPacked) != 0 &&
+        (flags & kAudioFormatFlagIsBigEndian) == 0 &&
+        bitsPerChannel == 32 && bytesPerFrame == 4;
+    return pcm16 || float32;
+}
+
+static void DVA_PublishRemoteIOMixerIfValidated(AudioUnit unit) {
+    const uintptr_t address = (uintptr_t)unit;
+    const uintptr_t enabledUnit =
+        atomic_load_explicit(&DVA_RemoteIOInputEnabledUnit, memory_order_acquire);
+    const uintptr_t formatUnit =
+        atomic_load_explicit(&DVA_RemoteIOStreamFormatUnit, memory_order_acquire);
+    uint64_t sampleRateBits =
+        atomic_load_explicit(&DVA_RemoteIOSampleRateBits, memory_order_relaxed);
+    double sampleRate = 0.0;
+    memcpy(&sampleRate, &sampleRateBits, sizeof(sampleRate));
+
+    const BOOL formatSupported = DVA_RemoteIOMixerFormatIsSupported(
+        atomic_load_explicit(&DVA_RemoteIOStreamFormatID, memory_order_relaxed),
+        atomic_load_explicit(&DVA_RemoteIOStreamFormatFlags, memory_order_relaxed),
+        atomic_load_explicit(&DVA_RemoteIOBytesPerFrame, memory_order_relaxed),
+        atomic_load_explicit(&DVA_RemoteIOChannels, memory_order_relaxed),
+        atomic_load_explicit(&DVA_RemoteIOBitsPerChannel, memory_order_relaxed),
+        sampleRate);
+
+    const BOOL eligible =
+        enabledUnit == address && formatUnit == address && formatSupported &&
+        DVA_MixerCaptureRouteIsEligible(DVA_CAPTURE_COMPONENT_TYPE_OUTPUT,
+            DVA_CAPTURE_SUBTYPE_REMOTE_IO, 1, 1, 1, 0);
+
+    if (eligible) {
+        atomic_store_explicit(&DVA_RemoteIOMixerUnit, address, memory_order_release);
+        atomic_fetch_add_explicit(&DVA_RemoteIOMixerValidationCount, 1,
+                                  memory_order_relaxed);
+    } else {
+        uintptr_t expected = address;
+        atomic_compare_exchange_strong_explicit(
+            &DVA_RemoteIOMixerUnit, &expected, 0,
+            memory_order_acq_rel, memory_order_acquire);
+    }
+}
+
+static void DVA_ObserveRemoteIOSetProperty(AudioUnit unit,
+                                          AudioUnitPropertyID propertyID,
+                                          AudioUnitScope scope,
+                                          AudioUnitElement element,
+                                          const void *data,
+                                          UInt32 dataSize) {
+    const uintptr_t address = (uintptr_t)unit;
+    if (propertyID == kAudioOutputUnitProperty_EnableIO &&
+        scope == kAudioUnitScope_Input && element == 1 &&
+        data && dataSize >= sizeof(UInt32)) {
+        UInt32 enabled = 0;
+        memcpy(&enabled, data, sizeof(enabled));
+        atomic_store_explicit(&DVA_RemoteIOMixerUnit, 0, memory_order_release);
+        if (enabled != 0) {
+            atomic_store_explicit(&DVA_RemoteIOInputEnabledUnit,
+                                  address, memory_order_release);
+        } else {
+            uintptr_t expected = address;
+            atomic_compare_exchange_strong_explicit(
+                &DVA_RemoteIOInputEnabledUnit, &expected, 0,
+                memory_order_acq_rel, memory_order_acquire);
+        }
+        DVA_PublishRemoteIOMixerIfValidated(unit);
+        return;
+    }
+
+    if (propertyID == kAudioUnitProperty_StreamFormat &&
+        scope == kAudioUnitScope_Output && element == 1) {
+        atomic_store_explicit(&DVA_RemoteIOMixerUnit, 0, memory_order_release);
+        atomic_store_explicit(&DVA_RemoteIOStreamFormatUnit, 0, memory_order_release);
+        if (!data || dataSize < sizeof(AudioStreamBasicDescription)) return;
+
+        AudioStreamBasicDescription format = {0};
+        memcpy(&format, data, sizeof(format));
+        uint64_t sampleRateBits = 0;
+        memcpy(&sampleRateBits, &format.mSampleRate, sizeof(sampleRateBits));
+
+        atomic_store_explicit(&DVA_RemoteIOStreamFormatID,
+                              format.mFormatID, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOStreamFormatFlags,
+                              format.mFormatFlags, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOBytesPerFrame,
+                              format.mBytesPerFrame, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOChannels,
+                              format.mChannelsPerFrame, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOBitsPerChannel,
+                              format.mBitsPerChannel, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOSampleRateBits,
+                              sampleRateBits, memory_order_relaxed);
+        atomic_store_explicit(&DVA_RemoteIOStreamFormatUnit,
+                              address, memory_order_release);
+        atomic_fetch_add_explicit(&DVA_RemoteIOFormatCaptureCount, 1,
+                                  memory_order_relaxed);
+
+        double sampleRate = 0.0;
+        memcpy(&sampleRate, &sampleRateBits, sizeof(sampleRate));
+        if (!DVA_RemoteIOMixerFormatIsSupported(
+                format.mFormatID, format.mFormatFlags, format.mBytesPerFrame,
+                format.mChannelsPerFrame, format.mBitsPerChannel, sampleRate)) {
+            atomic_fetch_add_explicit(&DVA_RemoteIOUnsupportedFormatEvents, 1,
+                                      memory_order_relaxed);
+        }
+        DVA_PublishRemoteIOMixerIfValidated(unit);
+    }
 }
 
 static void DVA_PublishCaptureUnitIfValidated(AudioUnit unit, uint32_t subtype) {
@@ -839,6 +980,12 @@ static OSStatus DVA_MonitoredAudioUnitSetProperty(
     uint32_t subtype = 0;
     const BOOL supportedIOUnit = DVA_GetSupportedIOUnitSubtype(unit, &subtype);
     if (!supportedIOUnit) return status;
+
+    if (subtype == DVA_CAPTURE_SUBTYPE_REMOTE_IO) {
+        DVA_ObserveRemoteIOSetProperty(unit, propertyID, scope, element,
+                                        data, dataSize);
+        return status; // RemoteIO is never published to Pitch or RNNoise.
+    }
 
     // Re-read the same unit after any live voice-processing bypass change.
     if (propertyID == kAUVoiceIOProperty_BypassVoiceProcessing) {
@@ -923,6 +1070,97 @@ static OSStatus DVA_MonitoredAudioUnitSetProperty(
     return status;
 }
 
+
+static void DVA_ApplyRemoteIOMixer(AudioUnit unit,
+                                  UInt32 numberFrames,
+                                  AudioBufferList *ioData) {
+    if (!ioData || ioData->mNumberBuffers != 1 ||
+        numberFrames == 0 || numberFrames > 4096) {
+        atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers, 1,
+                                  memory_order_relaxed);
+        return;
+    }
+
+    const uint32_t formatID =
+        atomic_load_explicit(&DVA_RemoteIOStreamFormatID, memory_order_relaxed);
+    const uint32_t flags =
+        atomic_load_explicit(&DVA_RemoteIOStreamFormatFlags, memory_order_relaxed);
+    const uint32_t bytesPerFrame =
+        atomic_load_explicit(&DVA_RemoteIOBytesPerFrame, memory_order_relaxed);
+    const uint32_t channels =
+        atomic_load_explicit(&DVA_RemoteIOChannels, memory_order_relaxed);
+    const uint32_t bits =
+        atomic_load_explicit(&DVA_RemoteIOBitsPerChannel, memory_order_relaxed);
+    uint64_t sampleRateBits =
+        atomic_load_explicit(&DVA_RemoteIOSampleRateBits, memory_order_relaxed);
+    double sampleRate = 0.0;
+    memcpy(&sampleRate, &sampleRateBits, sizeof(sampleRate));
+
+    if (!DVA_RemoteIOMixerFormatIsSupported(formatID, flags, bytesPerFrame,
+                                             channels, bits, sampleRate)) {
+        atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers, 1,
+                                  memory_order_relaxed);
+        return;
+    }
+
+    AudioBuffer *buffer = &ioData->mBuffers[0];
+    if (!buffer->mData || buffer->mNumberChannels != 1) {
+        atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers, 1,
+                                  memory_order_relaxed);
+        return;
+    }
+
+    const BOOL pcm16 =
+        (flags & kAudioFormatFlagIsSignedInteger) != 0 &&
+        bits == 16 && bytesPerFrame == 2;
+    const UInt32 expectedBytes = numberFrames * (pcm16 ? 2u : 4u);
+    if ((uint64_t)expectedBytes != (uint64_t)buffer->mDataByteSize) {
+        atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers, 1,
+                                  memory_order_relaxed);
+        return;
+    }
+
+    if (DVA_MixerAudioUnit != (uintptr_t)unit) {
+        DVA_MixerDSPReset(&DVA_MixerState);
+        DVA_MixerAudioUnit = (uintptr_t)unit;
+    }
+
+    const double inputGain =
+        (double)atomic_load_explicit(&DVA_MixerInputGainX1000, memory_order_relaxed) / 1000.0;
+    const double bassGain =
+        (double)atomic_load_explicit(&DVA_MixerBassGainX1000, memory_order_relaxed) / 1000.0;
+    const double midGain =
+        (double)atomic_load_explicit(&DVA_MixerMidGainX1000, memory_order_relaxed) / 1000.0;
+    const double trebleGain =
+        (double)atomic_load_explicit(&DVA_MixerTrebleGainX1000, memory_order_relaxed) / 1000.0;
+    const double compressor =
+        (double)atomic_load_explicit(&DVA_MixerCompressorX1000, memory_order_relaxed) / 1000.0;
+    const double gate =
+        (double)atomic_load_explicit(&DVA_MixerGateX1000, memory_order_relaxed) / 1000.0;
+    const double outputGain =
+        (double)atomic_load_explicit(&DVA_MixerOutputGainX1000, memory_order_relaxed) / 1000.0;
+    const double limiter =
+        (double)atomic_load_explicit(&DVA_MixerLimiterCeilingX10000, memory_order_relaxed) / 10000.0;
+
+    uint64_t limited = 0;
+    if (pcm16) {
+        limited = DVA_MixerDSPProcess((int16_t *)buffer->mData, numberFrames,
+            sampleRate, inputGain, bassGain, midGain, trebleGain, compressor,
+            gate, outputGain, limiter, &DVA_MixerState);
+    } else {
+        limited = DVA_MixerDSPProcessFloat32((float *)buffer->mData, numberFrames,
+            sampleRate, inputGain, bassGain, midGain, trebleGain, compressor,
+            gate, outputGain, limiter, &DVA_MixerState);
+    }
+
+    atomic_fetch_add_explicit(&DVA_MixerProcessedBuffers, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&DVA_MixerProcessedFrames, numberFrames, memory_order_relaxed);
+    if (limited) {
+        atomic_fetch_add_explicit(&DVA_MixerLimitedSamples, limited,
+                                  memory_order_relaxed);
+    }
+}
+
 static OSStatus DVA_MonitoredAudioUnitRender(
     AudioUnit unit,
     AudioUnitRenderActionFlags *actionFlags,
@@ -964,9 +1202,29 @@ static OSStatus DVA_MonitoredAudioUnitRender(
     atomic_fetch_add_explicit(&DVA_RenderBus1Frames, numberFrames, memory_order_relaxed);
     atomic_store_explicit(&DVA_RenderBus1LastFrames, numberFrames, memory_order_relaxed);
 
-    // Hard capture identity check. Bus 1 alone is not enough: only the exact
-    // RemoteIO/VoiceProcessingIO instance verified during input configuration
-    // may enter the microphone DSP path.
+    // RemoteIO is a separately verified Mixer-only path. It cannot enter the
+    // pitch/RNNoise pipeline, whose capture identity remains strict active VPIO.
+    const uintptr_t remoteMixerUnit =
+        atomic_load_explicit(&DVA_RemoteIOMixerUnit, memory_order_acquire);
+    if (remoteMixerUnit != 0 && remoteMixerUnit == (uintptr_t)unit) {
+        atomic_fetch_add_explicit(&DVA_RemoteIOMixerRenderCalls, 1,
+                                  memory_order_relaxed);
+        if (!atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed)) {
+            return status;
+        }
+        if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy,
+                                              memory_order_acquire)) {
+            atomic_fetch_add_explicit(&DVA_DSPConcurrentBypasses, 1,
+                                      memory_order_relaxed);
+            return status;
+        }
+        DVA_ApplyRemoteIOMixer(unit, numberFrames, ioData);
+        atomic_flag_clear_explicit(&DVA_DSPRenderBusy, memory_order_release);
+        return status;
+    }
+
+    // Hard capture identity check. Pitch and RNNoise remain limited to the exact
+    // VoiceProcessingIO instance with a positively confirmed active processor.
     const uintptr_t captureUnit =
         atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
     if (captureUnit == 0 || captureUnit != (uintptr_t)unit) {
@@ -1086,8 +1344,14 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
     uint64_t errors = atomic_load_explicit(&DVA_RenderErrors, memory_order_relaxed);
     uintptr_t captureUnit = atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
     uintptr_t inputEnabledUnit = atomic_load_explicit(&DVA_CaptureInputEnabledUnit, memory_order_relaxed);
+    uintptr_t remoteMixerUnit = atomic_load_explicit(&DVA_RemoteIOMixerUnit, memory_order_acquire);
+    uintptr_t remoteInputEnabledUnit = atomic_load_explicit(&DVA_RemoteIOInputEnabledUnit, memory_order_acquire);
+    uintptr_t remoteFormatUnit = atomic_load_explicit(&DVA_RemoteIOStreamFormatUnit, memory_order_acquire);
     uint32_t captureSubtype = atomic_load_explicit(&DVA_CaptureUnitSubtype, memory_order_relaxed);
     uint64_t captureValidations = atomic_load_explicit(&DVA_CaptureUnitValidationCount, memory_order_relaxed);
+    uint64_t remoteValidations = atomic_load_explicit(&DVA_RemoteIOMixerValidationCount, memory_order_relaxed);
+    uint64_t remoteRenderCalls = atomic_load_explicit(&DVA_RemoteIOMixerRenderCalls, memory_order_relaxed);
+    uint64_t remoteUnsupportedFormats = atomic_load_explicit(&DVA_RemoteIOUnsupportedFormatEvents, memory_order_relaxed);
     uint64_t captureRejected = atomic_load_explicit(&DVA_CaptureUnitRejectedRenderCalls, memory_order_relaxed);
     uint64_t remoteConfigEvents =
         atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
@@ -1114,6 +1378,29 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         atomic_load_explicit(&DVA_StreamSampleRateBits, memory_order_relaxed);
     double sampleRate = 0.0;
     memcpy(&sampleRate, &sampleRateBits, sizeof(sampleRate));
+
+    /* Prefer the isolated RemoteIO format when reporting a verified mic path. */
+    if (remoteFormatUnit != 0 && remoteFormatUnit == remoteInputEnabledUnit) {
+        formatCaptures = atomic_load_explicit(&DVA_RemoteIOFormatCaptureCount, memory_order_relaxed);
+        formatID = atomic_load_explicit(&DVA_RemoteIOStreamFormatID, memory_order_relaxed);
+        formatFlags = atomic_load_explicit(&DVA_RemoteIOStreamFormatFlags, memory_order_relaxed);
+        bytesPerFrame = atomic_load_explicit(&DVA_RemoteIOBytesPerFrame, memory_order_relaxed);
+        channels = atomic_load_explicit(&DVA_RemoteIOChannels, memory_order_relaxed);
+        bitsPerChannel = atomic_load_explicit(&DVA_RemoteIOBitsPerChannel, memory_order_relaxed);
+        sampleRateBits = atomic_load_explicit(&DVA_RemoteIOSampleRateBits, memory_order_relaxed);
+        memcpy(&sampleRate, &sampleRateBits, sizeof(sampleRate));
+    }
+
+    NSString *captureStatus = captureUnit ? @"VPIO validated" :
+        (remoteMixerUnit ? @"RemoteIO mixer-only validated" : @"not validated");
+    uint32_t displayedSubtype = captureUnit ? captureSubtype :
+        (remoteMixerUnit ? DVA_CAPTURE_SUBTYPE_REMOTE_IO : captureSubtype);
+    NSString *remoteMixerStatus = remoteMixerUnit
+        ? @"validated: Mixer only; AEC not guaranteed"
+        : @"not validated";
+    NSString *remoteFormatStatus = (remoteFormatUnit != 0 &&
+        remoteFormatUnit == remoteInputEnabledUnit)
+        ? @"captured" : @"not captured";
 
     BOOL signedPCM = (formatFlags & kAudioFormatFlagIsSignedInteger) != 0;
     BOOL packedPCM = (formatFlags & kAudioFormatFlagIsPacked) != 0;
@@ -1242,6 +1529,7 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
          "قناة الإخراج 0: %llu، الناجح: %llu\n"
          "قنوات أخرى: %llu | أخطاء القراءة: %llu\n"
          "حارس الالتقاط: %@ | subtype=0x%08x | input-enabled=%@ | تحقق=%llu | استدعاءات bus1 المرفوضة=%llu\n"
+         "مسار Mixer RemoteIO: %@ | الصيغة=%@ | callbacks=%llu | صيغ غير مدعومة=%llu\n"
          "مرات ضبط صيغة الصوت: %llu\n"
          "الصيغة: %@ | المعدل: %.0f Hz | الإطارات/الحزمة: %u\n"
          "دفعات الإدخال المطابقة: %llu\n"
@@ -1274,11 +1562,15 @@ static NSString *DVA_AudioUnitRenderActivityReport(void) {
         (unsigned long long)bus0OK,
         (unsigned long long)other,
         (unsigned long long)errors,
-        captureUnit ? @"validated" : @"not validated",
-        captureSubtype,
-        inputEnabledUnit ? @"yes" : @"no",
-        (unsigned long long)captureValidations,
+        captureStatus,
+        displayedSubtype,
+        (inputEnabledUnit || remoteInputEnabledUnit) ? @"yes" : @"no",
+        (unsigned long long)(captureValidations + remoteValidations),
         (unsigned long long)captureRejected,
+        remoteMixerStatus,
+        remoteFormatStatus,
+        (unsigned long long)remoteRenderCalls,
+        (unsigned long long)remoteUnsupportedFormats,
         (unsigned long long)formatCaptures,
         formatName,
         sampleRate,
@@ -2023,6 +2315,10 @@ static void DVA_UpdateMixerButton(void) {
     const uint64_t callbacks = atomic_load_explicit(&DVA_MixerProcessedBuffers, memory_order_relaxed);
     const uint64_t remoteEvents = atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
     const uint64_t vpioEvents = atomic_load_explicit(&DVA_VoiceProcessingIOConfigEvents, memory_order_relaxed);
+    const uintptr_t remoteMixerUnit =
+        atomic_load_explicit(&DVA_RemoteIOMixerUnit, memory_order_acquire);
+    const uint64_t remoteRenderCalls =
+        atomic_load_explicit(&DVA_RemoteIOMixerRenderCalls, memory_order_relaxed);
 
     NSString *title = @"تشغيل المكسر";
     UIColor *color = UIColor.systemYellowColor;
@@ -2030,8 +2326,14 @@ static void DVA_UpdateMixerButton(void) {
         if (unit && subtype == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO && callbacks > 0) {
             title = @"المكسر يعالج ✓";
             color = UIColor.systemGreenColor;
+        } else if (remoteMixerUnit != 0 && remoteRenderCalls > 0 && callbacks > 0) {
+            title = @"Mixer يعمل عبر RemoteIO بلا AEC";
+            color = UIColor.systemOrangeColor;
+        } else if (remoteMixerUnit != 0) {
+            title = @"RemoteIO موثّق: Mixer فقط";
+            color = UIColor.systemOrangeColor;
         } else if (!unit && remoteEvents > 0 && vpioEvents == 0) {
-            title = @"محجوب: RemoteIO بلا AEC";
+            title = @"RemoteIO: بانتظار تحقق المايك والصيغة";
             color = UIColor.systemOrangeColor;
         } else if (unit && subtype == DVA_CAPTURE_SUBTYPE_VOICE_PROCESSING_IO) {
             title = @"VPIO: بانتظار عينات";
@@ -2076,10 +2378,14 @@ static void DVA_Update(void) {
             atomic_load_explicit(&DVA_RemoteIOConfigEvents, memory_order_relaxed);
         const uint64_t vpioEvents =
             atomic_load_explicit(&DVA_VoiceProcessingIOConfigEvents, memory_order_relaxed);
+        const uintptr_t remoteMixerUnit =
+            atomic_load_explicit(&DVA_RemoteIOMixerUnit, memory_order_acquire);
         const int bypassState =
             atomic_load_explicit(&DVA_NativeBypassState, memory_order_relaxed);
-        if (vpioEvents == 0 && remoteEvents > 0) {
-            DVAInfoLabel.text = @"RemoteIO مرصودة؛ حُجبت المؤثرات لأن إلغاء الصدى غير مثبت. استخدم سماعة أو مسار VoiceProcessingIO.";
+        if (remoteMixerUnit != 0) {
+            DVAInfoLabel.text = @"RemoteIO موثّقة للمكسر فقط؛ AEC غير مضمون، والتخشين والتنقية محجوبان.";
+        } else if (vpioEvents == 0 && remoteEvents > 0) {
+            DVAInfoLabel.text = @"RemoteIO مرصودة؛ المكسر ينتظر توثيق EnableIO وصيغة المايك. التخشين والتنقية محجوبان.";
         } else if (vpioEvents == 0) {
             DVAInfoLabel.text = @"المراقبة مفعلة؛ بانتظار وحدة VoiceProcessingIO";
         } else if (bypassState != 0) {
