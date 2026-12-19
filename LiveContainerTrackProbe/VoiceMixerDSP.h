@@ -12,7 +12,7 @@ static inline void DVA_MixerDSPReset(DVA_MixerDSPState *s){
 static inline uint64_t DVA_MixerDSPProcess(int16_t *p,uint32_t n,double sr,
  double in,double bass,double mid,double treble,double comp,double gate,double out,double ceiling,DVA_MixerDSPState *s){
  if(!p||!n||!s||!isfinite(sr)||sr<8000||sr>192000)return 0;
- in=DVA_MixClamp(in,.25,2);bass=DVA_MixClamp(bass,.5,2);mid=DVA_MixClamp(mid,.5,2);treble=DVA_MixClamp(treble,.5,2);
+ in=DVA_MixClamp(in,.5,1.25);bass=DVA_MixClamp(bass,.707946,1.412538);mid=DVA_MixClamp(mid,.707946,1.412538);treble=DVA_MixClamp(treble,.707946,1.412538);
  comp=DVA_MixClamp(comp,0,1);gate=DVA_MixClamp(gate,0,1);out=DVA_MixClamp(out,.25,2);ceiling=DVA_MixClamp(ceiling,.25,.95);
  if(!s->initialized)DVA_MixerDSPReset(s);
  const double pi=3.14159265358979323846,ab=1-exp(-2*pi*180/sr),am=1-exp(-2*pi*2600/sr);
@@ -37,7 +37,7 @@ static inline uint64_t DVA_MixerDSPProcess(int16_t *p,uint32_t n,double sr,
 static inline uint64_t DVA_MixerDSPProcessFloat32(float *p,uint32_t n,double sr,
  double in,double bass,double mid,double treble,double comp,double gate,double out,double ceiling,DVA_MixerDSPState *s){
  if(!p||!n||!s||!isfinite(sr)||sr<8000||sr>192000)return 0;
- in=DVA_MixClamp(in,.25,2);bass=DVA_MixClamp(bass,.5,2);mid=DVA_MixClamp(mid,.5,2);treble=DVA_MixClamp(treble,.5,2);
+ in=DVA_MixClamp(in,.5,1.25);bass=DVA_MixClamp(bass,.707946,1.412538);mid=DVA_MixClamp(mid,.707946,1.412538);treble=DVA_MixClamp(treble,.707946,1.412538);
  comp=DVA_MixClamp(comp,0,1);gate=DVA_MixClamp(gate,0,1);out=DVA_MixClamp(out,.25,2);ceiling=DVA_MixClamp(ceiling,.25,.95);
  if(!s->initialized)DVA_MixerDSPReset(s);
  const double pi=3.14159265358979323846,ab=1-exp(-2*pi*180/sr),am=1-exp(-2*pi*2600/sr);
