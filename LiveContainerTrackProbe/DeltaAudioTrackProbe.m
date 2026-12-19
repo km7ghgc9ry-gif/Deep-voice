@@ -1873,7 +1873,7 @@ static void DVA_Update(void) {
             @"VPIO نشطة | تنقية %@ | طبقة %@ | المكسر %@ | %llu | %dms",
             autoClean ? @"تعمل" : @"متوقفة",
             enabled ? @"يعمل" : @"متوقف",
-            (!mixerEnabled ? @"متوقف" : (mixerCallbacks > 0 ? @"يعالج" : @"بانتظار عينات")),
+            (!atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed) ? @"متوقف" : (mixerCallbacks > 0 ? @"يعالج" : @"بانتظار عينات")),
             (unsigned long long)processed,
             latencyMs];
     }
