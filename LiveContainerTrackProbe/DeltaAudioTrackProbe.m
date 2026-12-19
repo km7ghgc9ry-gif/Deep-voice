@@ -167,7 +167,11 @@ static _Atomic(uint64_t) DVA_RNNoiseQueueOverflows = 0;
 static _Atomic(uint64_t) DVA_RNNoiseQueueUnderflows = 0;
 static _Atomic(uint64_t) DVA_RNNoiseUnsupportedFormatBuffers = 0;
 static _Atomic(uint32_t) DVA_RNNoisePendingSamples = 0;
-static _Atomic(int) DVA_RNNoiseStreamResetRequested = 0;
+static _Atomic(int) DVA_RNNoiseRecoveryRequired = 0;
+static _Atomic(int) DVA_RNNoiseRecoveryAttempted = 0;
+static _Atomic(int) DVA_RNNoiseRecoveryCompleted = 0;
+static _Atomic(uint64_t) DVA_RNNoiseRecoveryEvents = 0;
+static double DVA_RNNoiseStreamSampleRate = 0.0;
 static atomic_flag DVA_DSPRenderBusy = ATOMIC_FLAG_INIT;
 static _Atomic(uint64_t) DVA_DSPConcurrentBypasses = 0;
 static _Atomic(uint32_t) DVA_DiagnosticsSampleCounter = 0;
@@ -179,17 +183,78 @@ static void DVA_ResetRNNoiseStreamState(void) {
     DVA_RNNoisePreviousVAD = 0.0f;
     DVA_RNNoiseHasPreviousFrame = 0;
     DVA_RNNoiseStreamUnit = 0;
+    DVA_RNNoiseStreamSampleRate = 0.0;
     atomic_store_explicit(&DVA_RNNoisePendingSamples, 0, memory_order_relaxed);
-    atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 0, memory_order_relaxed);
 }
 
 /*
- * Request a pipeline reset without touching live audio state from the UI thread.
- * The next validated capture callback consumes this flag while holding the
- * render guard and resets only the fixed-size stream adapter.
+ * Realtime-safe request: stop RNNoise immediately without touching its model
+ * or frame buffers. Full model reinitialization is deferred to the control
+ * thread while it owns DVA_DSPRenderBusy.
  */
-static void DVA_RequestRNNoisePipelineReset(void) {
-    atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
+static void DVA_RequestRNNoiseRecovery(void) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &DVA_RNNoiseRecoveryRequired, &expected, 1,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&DVA_RNNoiseRecoveryEvents, 1,
+                                  memory_order_relaxed);
+        atomic_store_explicit(&DVA_RNNoiseRecoveryAttempted, 0,
+                              memory_order_relaxed);
+    }
+    atomic_store_explicit(&DVA_AutoCleanEnabled, 0, memory_order_release);
+}
+
+/* Only call from a control/UI thread. The flag prevents a race with render. */
+static BOOL DVA_ResetRNNoisePipelineOnControlThread(BOOL resetModel) {
+    if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy,
+                                          memory_order_acquire)) return NO;
+
+    BOOL ok = YES;
+    if (resetModel) {
+        ok = DVA_RNNoiseState != NULL &&
+             rnnoise_init(DVA_RNNoiseState, NULL) == 0;
+    }
+    if (ok) {
+        DVA_ResetRNNoiseStreamState();
+        atomic_store_explicit(&DVA_RNNoiseRecoveryRequired, 0,
+                              memory_order_release);
+        atomic_store_explicit(&DVA_RNNoiseRecoveryAttempted, 0,
+                              memory_order_relaxed);
+    }
+    atomic_flag_clear_explicit(&DVA_DSPRenderBusy, memory_order_release);
+    return ok;
+}
+
+/* Timer-driven retry. A failed model init remains stopped until user retry. */
+static void DVA_TryRecoverRNNoiseOnControlThread(void) {
+    if (!atomic_load_explicit(&DVA_RNNoiseRecoveryRequired,
+                              memory_order_acquire) ||
+        atomic_load_explicit(&DVA_RNNoiseRecoveryAttempted,
+                             memory_order_relaxed)) return;
+
+    if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy,
+                                          memory_order_acquire)) return;
+
+    atomic_store_explicit(&DVA_RNNoiseRecoveryAttempted, 1,
+                          memory_order_relaxed);
+    const BOOL ok = DVA_RNNoiseState != NULL &&
+                    rnnoise_init(DVA_RNNoiseState, NULL) == 0;
+    if (ok) {
+        DVA_ResetRNNoiseStreamState();
+        atomic_store_explicit(&DVA_RNNoiseRecoveryRequired, 0,
+                              memory_order_release);
+        atomic_store_explicit(&DVA_RNNoiseRecoveryAttempted, 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&DVA_RNNoiseRecoveryCompleted, 1,
+                              memory_order_release);
+    }
+    atomic_flag_clear_explicit(&DVA_DSPRenderBusy, memory_order_release);
+
+    if (ok) {
+        [[NSUserDefaults standardUserDefaults] setBool:NO
+                                                 forKey:@"DVA.AutoClean.Enabled"];
+    }
 }
 
 static int DVA_RNNoiseProcessStreamFrame(void *context,
@@ -243,19 +308,16 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
                                    OSStatus status) {
     const int deepEnabled =
         atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
-    const int autoClean =
+    int autoClean =
         atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
+    if (atomic_load_explicit(&DVA_RNNoiseRecoveryRequired, memory_order_acquire)) {
+        autoClean = 0;
+    }
     const int mixerEnabled =
         atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed);
 
     if (status != noErr || outputBus != 1 || !ioData ||
         (!deepEnabled && !autoClean && !mixerEnabled)) return;
-
-    if (autoClean &&
-        atomic_exchange_explicit(&DVA_RNNoiseStreamResetRequested, 0,
-                                 memory_order_acq_rel)) {
-        DVA_ResetRNNoiseStreamState();
-    }
 
     uintptr_t configuredUnit =
         atomic_load_explicit(&DVA_CaptureUnit, memory_order_acquire);
@@ -279,6 +341,13 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
     double streamSampleRate = 0.0;
     memcpy(&streamSampleRate, &sampleRateBits, sizeof(streamSampleRate));
 
+    if (autoClean && DVA_RNNoiseStreamUnit != 0 &&
+        (DVA_RNNoiseStreamUnit != (uintptr_t)unit ||
+         fabs(streamSampleRate - DVA_RNNoiseStreamSampleRate) >= 0.5)) {
+        DVA_RequestRNNoiseRecovery();
+        autoClean = 0;
+    }
+
     const BOOL isPCM16Mono =
         formatID == kAudioFormatLinearPCM &&
         (flags & kAudioFormatFlagIsSignedInteger) != 0 &&
@@ -298,7 +367,8 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         if (autoClean) {
             atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers, 1,
                                       memory_order_relaxed);
-            DVA_ResetRNNoiseStreamState();
+            DVA_RequestRNNoiseRecovery();
+            autoClean = 0;
         }
         if (mixerEnabled && isFloat32Mono &&
             ioData->mNumberBuffers == 1 && numberFrames > 0) {
@@ -337,7 +407,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
         if (autoClean) {
             atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
-            DVA_ResetRNNoiseStreamState();
+            DVA_RequestRNNoiseRecovery();
         }
         return;
     }
@@ -347,7 +417,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
         if (mixerEnabled) atomic_fetch_add_explicit(&DVA_MixerUnsupportedFormatBuffers,1,memory_order_relaxed);
         if (autoClean) {
             atomic_fetch_add_explicit(&DVA_RNNoiseUnsupportedFormatBuffers,1,memory_order_relaxed);
-            DVA_ResetRNNoiseStreamState();
+            DVA_RequestRNNoiseRecovery();
         }
         return;
     }
@@ -366,6 +436,7 @@ static void DVA_ApplyDeepVoicePCM16(AudioUnit unit,
             if (DVA_RNNoiseStreamUnit != (uintptr_t)unit) {
                 DVA_ResetRNNoiseStreamState();
                 DVA_RNNoiseStreamUnit = (uintptr_t)unit;
+                DVA_RNNoiseStreamSampleRate = streamSampleRate;
             }
             if ((numberFrames % DVA_RNNOISE_FRAME_SIZE) != 0) {
                 atomic_fetch_add_explicit(&DVA_RNNoisePartialCallbacks, 1,
@@ -869,7 +940,7 @@ static OSStatus DVA_MonitoredAudioUnitRender(
     if (status != noErr) {
         atomic_fetch_add_explicit(&DVA_RenderErrors, 1, memory_order_relaxed);
         if (atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed)) {
-            atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
+            DVA_RequestRNNoiseRecovery();
         }
         return status;
     }
@@ -918,7 +989,7 @@ static OSStatus DVA_MonitoredAudioUnitRender(
     if (atomic_flag_test_and_set_explicit(&DVA_DSPRenderBusy, memory_order_acquire)) {
         atomic_fetch_add_explicit(&DVA_DSPConcurrentBypasses, 1, memory_order_relaxed);
         if (autoClean) {
-            atomic_store_explicit(&DVA_RNNoiseStreamResetRequested, 1, memory_order_release);
+            DVA_RequestRNNoiseRecovery();
         }
         return status;
     }
@@ -987,10 +1058,10 @@ static BOOL DVA_EnsureRNNoiseReady(void) {
 static BOOL DVA_PrepareAudioEffect(BOOL needsPitch, BOOL needsCleanup) {
     if (needsPitch && !DVA_EnsurePitchEngineReady()) return NO;
     if (needsCleanup) {
-        // Create RNNoise once, before enabling the callback. Never call
-        // rnnoise_init() on a state that might still be in use by Core Audio.
         if (!DVA_EnsureRNNoiseReady()) return NO;
-        DVA_RequestRNNoisePipelineReset();
+        const BOOL alreadyReady =
+            atomic_load_explicit(&DVA_RNNoiseReady, memory_order_acquire) != 0;
+        if (!DVA_ResetRNNoisePipelineOnControlThread(alreadyReady)) return NO;
     }
     return DVA_InstallAudioUnitRenderMonitor();
 }
@@ -1961,6 +2032,7 @@ static void DVA_UpdateMixerButton(void) {
     [DVAMixerEnableButton setTitleColor:color forState:UIControlStateNormal];
 }
 static void DVA_Update(void) {
+    DVA_TryRecoverRNNoiseOnControlThread();
     if (!DVAInfoLabel || !DVARootPanel || DVARootPanel.hidden || DVAMinimized) return;
     int enabled = atomic_load_explicit(&DVA_DeepVoiceEnabled, memory_order_relaxed);
     int autoClean = atomic_load_explicit(&DVA_AutoCleanEnabled, memory_order_relaxed);
@@ -1978,7 +2050,13 @@ static void DVA_Update(void) {
     const int latencySamples =
         DVA_PitchEngineInputLatencySamples() + DVA_PitchEngineOutputLatencySamples();
     const int latencyMs = latencySamples > 0 ? (latencySamples * 1000) / 48000 : 0;
-    if (DVA_PitchEngineIsTripped()) {
+    if (atomic_load_explicit(&DVA_RNNoiseRecoveryRequired, memory_order_acquire)) {
+        const BOOL failed =
+            atomic_load_explicit(&DVA_RNNoiseRecoveryAttempted, memory_order_relaxed) != 0;
+        DVAInfoLabel.text = failed
+            ? @"أوقفت التنقية بعد انقطاع الصوت وتعذرت إعادة تهيئة RNNoise. جرّب إعادة تفعيلها بعد إغلاق المايك."
+            : @"أوقفت التنقية احترازياً بعد انقطاع/تغيّر مسار الصوت. يجري تأمين وإعادة تهيئة المسار.";
+    } else if (DVA_PitchEngineIsTripped()) {
         DVAInfoLabel.text = @"حماية الأداء: أوقفت تعديل الطبقة تلقائياً";
     } else if (!atomic_load_explicit(&DVA_RenderHookInstalled, memory_order_relaxed)) {
         DVAInfoLabel.text = @"وضع آمن: لا اعتراض لمسار المايك";
@@ -2008,6 +2086,9 @@ static void DVA_Update(void) {
             (!atomic_load_explicit(&DVA_MixerEnabled, memory_order_relaxed) ? @"متوقف" : (mixerCallbacks > 0 ? @"يعالج" : @"بانتظار عينات")),
             (unsigned long long)processed,
             latencyMs];
+    }
+    if (atomic_exchange_explicit(&DVA_RNNoiseRecoveryCompleted, 0, memory_order_acq_rel)) {
+        DVAInfoLabel.text = @"أُعيدت تهيئة RNNoise بأمان. التنقية متوقفة، فعّلها يدوياً بعد استقرار المايك.";
     }
 }
 
