@@ -268,7 +268,7 @@ jobs:
           zip -qry "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" .
           cp "$GITHUB_WORKSPACE/DeepVoice-CaptureGuard-v9-Install.zip" "$GITHUB_WORKSPACE/dist/"
           file "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib"
-          xcrun --sdk iphoneos lipo -verify_arch arm64 "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib" -verify_arch arm64
           shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-CaptureGuard-v9.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
