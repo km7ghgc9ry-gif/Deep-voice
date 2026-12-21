@@ -53,7 +53,7 @@ jobs:
           file dist/DeepVoiceNext-Engine.dylib | tee dist/BINARY-TYPE.txt
           grep -q "Mach-O" dist/BINARY-TYPE.txt
           grep -q "dynamically linked shared library" dist/BINARY-TYPE.txt
-          xcrun --sdk iphoneos lipo -verify_arch arm64 dist/DeepVoiceNext-Engine.dylib
+          xcrun --sdk iphoneos lipo dist/DeepVoiceNext-Engine.dylib -verify_arch arm64
           xcrun --sdk iphoneos otool -hv dist/DeepVoiceNext-Engine.dylib | tee dist/MACHO-HEADER.txt
           grep -q "DYLIB" dist/MACHO-HEADER.txt
           xcrun --sdk iphoneos nm -gU dist/DeepVoiceNext-Engine.dylib | tee dist/EXPORTED-SYMBOLS.txt
