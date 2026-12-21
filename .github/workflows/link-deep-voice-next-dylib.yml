@@ -42,7 +42,7 @@ jobs:
             -target arm64-apple-ios15.0 \
             -isysroot "$SDK_PATH" \
             -dynamiclib \
-            -Wl,-all_load "$SDK_DIR/libDeepVoiceNext.a" -Wl,-noall_load \
+            -Wl,-all_load "$SDK_DIR/libDeepVoiceNext.a" \
             -Wl,-undefined,error \
             -Wl,-install_name,@rpath/DeepVoiceNext-Engine.dylib \
             -Wl,-headerpad_max_install_names \
