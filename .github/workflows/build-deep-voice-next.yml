@@ -61,7 +61,8 @@ jobs:
           if text.count(old) != 1:
               raise SystemExit("Expected exactly one upstream AVX option to patch")
           cmake_file.write_text(text.replace(old, new), encoding="utf-8")
-          print("Patched only the unsupported -mavx build flag for iOS ARM64 portability")
+          cmake_file.write_text(text.replace(old, new).replace("target_compile_definitions(pffft_static PUBLIC PFFFT_STATIC_DEFINE)", "target_compile_definitions(pffft_static PUBLIC PFFFT_STATIC_DEFINE PRIVATE PFFFT_COMMON_NO_DOUBLE)"), encoding="utf-8")
+          print("Patched unsupported -mavx and disabled unused double-precision PFFFT common symbols (pbshift uses float API)")
           PY
 
           git -C build-deps/pbshift rev-parse HEAD
