@@ -1,4 +1,4 @@
-name: Build Deep Voice Mixer v14
+name: Build Deep Voice Mixer v17
 
 on:
   push:
@@ -42,12 +42,13 @@ jobs:
             -o build-track/voice-pitch-tests
           ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-pitch-tests
 
-      - name: Test validated RemoteIO microphone and active VoiceProcessingIO guard
+      - name: Test strict VPIO DSP guard and isolated RemoteIO Mixer route
         shell: bash
         run: |
           set -euo pipefail
           clang -std=c11 -Wall -Wextra -Werror -ILiveContainerTrackProbe LiveContainerTrackProbe/tests/CaptureRouteGuardTests.c -framework AudioToolbox -o build-track/capture-route-tests
           ./build-track/capture-route-tests
+          python3 LiveContainerTrackProbe/tests/RemoteIOMixerIsolationTests.py
 
       - name: Run real-time mixer DSP regression tests
         shell: bash
@@ -55,6 +56,24 @@ jobs:
           set -euo pipefail
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -ILiveContainerTrackProbe LiveContainerTrackProbe/tests/VoiceMixerDSPTests.c -lm -o build-track/voice-mixer-tests
           ASAN_OPTIONS=detect_leaks=0 ./build-track/voice-mixer-tests
+
+      - name: Test RNNoise streaming adapter across irregular callback sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -ILiveContainerTrackProbe \
+            LiveContainerTrackProbe/tests/RNNoiseStreamAdapterTests.c \
+            -o build-track/rnnoise-stream-tests
+          ASAN_OPTIONS=detect_leaks=0 ./build-track/rnnoise-stream-tests
+
+
+      - name: Verify RNNoise model and audio-session thread boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 LiveContainerTrackProbe/tests/RNNoiseRealtimeBoundaryTests.py
 
       - name: Build fishhook C object
         shell: bash
@@ -181,27 +200,29 @@ jobs:
           mkdir -p package-track
           cp build-track/DeltaAudioTrackProbe.dylib package-track/
           mkdir -p dist
-          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v14.dylib
+          cp build-track/DeltaAudioTrackProbe.dylib dist/DeepVoice-Mixer-v17.dylib
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-STRETCH-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/SIGNALSMITH-LINEAR-MIT.txt package-track/
           cp LiveContainerTrackProbe/third_party/UPSTREAM.md package-track/
           cat > package-track/README.txt <<'EOF'
-          DEEP VOICE MIXER v14 (EXPERIMENTAL)
+          DEEP VOICE MIXER v17 (EXPERIMENTAL)
 
-          CAPTURE ROUTE GUARD (EXPERIMENTAL)
+          CAPTURE ROUTE GUARD (STRICT, EXPERIMENTAL)
           The render hook always calls Apple's original AudioUnitRender exactly once.
-          It mutates bus 1 only after validating the exact AudioUnit instance from
-          both input EnableIO (Input scope, element 1, enabled=1) and the microphone
-          stream format (Output scope, element 1).
-          RemoteIO is accepted only after both observations match the same unit.
-          VoiceProcessingIO additionally requires BypassVoiceProcessing to be read
-          as 0 for that same unit. Bus 0, other buses, disabled microphone input,
-          bypassed VoiceProcessingIO and unknown units remain pass-through.
-          RemoteIO does not prove that voice-specific echo cancellation is active;
-          acoustic echo may still occur if speaker sound reaches the microphone.
-          Use headphones for initial tests. The route predicate is covered by native CI.
-          If the host configures its AudioUnit before this dylib constructor runs,
-          the observer may miss initial configuration and will fail closed.
+          Pitch and RNNoise are permitted only on the exact VoiceProcessingIO input
+          after input EnableIO is observed on Input scope, element 1, enabled=1;
+          the microphone stream format is observed on Output scope, element 1; and
+          BypassVoiceProcessing reads as 0 for that same unit.
+          Mixer has a separate RemoteIO-only admission path: it requires the exact
+          unit's input EnableIO=1 and a supported mono packed PCM16 or Float32
+          microphone stream format. RemoteIO receives Mixer DSP only; pitch and
+          RNNoise remain blocked. RemoteIO does not prove acoustic echo cancellation.
+          Bus 0, other buses, disabled input, unsupported formats and unknown units
+          remain untouched. Use headphones for initial RemoteIO Mixer tests.
+          This tweak does not take ownership of Roblox's AVAudioSession.
+          The route predicate is tested in native CI. If the host configures its
+          AudioUnit before this dylib constructor runs, the observer may miss
+          initial configuration and the effect will fail closed.
 
           MIXER SAMPLE FORMATS
           The mixer supports mono packed little-endian PCM16 and mono packed
@@ -245,7 +266,7 @@ jobs:
           NATURAL PITCH QUALITY
           Pitch transposition uses Signalsmith's documented 8 kHz tonality limit
           and retains its formant-compensation path. The slider is a pitch-strength
-          control, not a dry/wet blend. The usable range is capped at -3 semitones
+          control, not a dry/wet blend. The usable range is capped at -1.5 to +1.0 semitones
           because stronger changes make speech increasingly artificial.
           Do not mix the delayed phase-vocoder output with the immediate dry mic
           signal without a latency-matched dry delay line; doing so can create
@@ -253,23 +274,38 @@ jobs:
 
           VOICE PROCESSING AND ECHO
           This tweak does not overwrite Roblox's AVAudioSession mode or replace its
-          audio unit. AVAudioSessionModeVoiceChat alone does not guarantee AEC:
-          Apple documents that voice-specific processing requires Voice Processing
-          I/O or AVAudioEngine voice processing. The report inspects VoiceProcessingIO and reads its bypass/AGC properties on
-          global scope, element 1, matching WebRTC's iOS input-bus convention.
-          DSP is blocked unless bypass is confirmed as 0.
-          This does not prove residual echo is eliminated in every Roblox route.
-          WebRTC AEC also needs the synchronized far-end render reference; this
-          tweak does not own that stream, so it does not inject a second AEC.
+          audio unit. Apple documents that chat-mode voice processing requires
+          Voice Processing I/O or AVAudioEngine voice processing; VoiceChat mode
+          alone is not an echo-canceller substitute.
+          DSP is enabled only for a positively validated VoiceProcessingIO unit
+          whose BypassVoiceProcessing property reads 0. RemoteIO is always rejected.
+          The diagnostic report reads Apple echo-cancelled-input availability/state
+          on iOS 18.2+ when present, without setting preferences or changing session
+          category/mode. This separate hardware feature is limited to certain
+          2024-or-later iPhone models and is not a promised fallback for older phones.
+          WebRTC AEC needs a synchronized far-end render reference; this tweak does
+          not own that reference and therefore does not inject a second AEC.
+          Active VPIO is a necessary safety gate, not proof that every residual echo
+          is eliminated in every Roblox/iOS route.
 
           NOISE CLEANUP
-          RNNoise is independently opt-in and allocated only when requested.
-          It requires 480-sample frames at 48 kHz. The current callback adapter
-          processes only callbacks whose frame count is a multiple of 480; other
-          callback sizes are skipped and counted in the diagnostic report. Stateful
-          480-sample buffering is still a separate future change and must be tested
-          for latency before activation.
-          Keep it off for the first pitch-engine test. No local AGC is added.
+          RNNoise is independently opt-in and initialized on the control thread.
+          The streaming adapter accumulates arbitrary callback sizes into exact
+          480-sample mono PCM frames at 48 kHz, preserving sample order and length.
+          RNNoise synthesis returns the preceding frame; the adapter accounts for
+          that one-frame synthesis delay plus one frame of assembly, for 960 samples
+          (20 ms) total latency at 48 kHz. The render callback uses fixed state and
+          buffers only, with no allocation or locking. Unsupported sample rates,
+          layouts and callbacks above 4096 frames bypass RNNoise safely and are
+          counted. Diagnostics expose partial callbacks, pending samples, queue
+          overflow/underflow and the expected latency. CI tests irregular callback
+          sizes and sample-for-sample alignment using a delayed frame processor.
+          Render errors, concurrent bypasses, route changes and unsupported
+          layouts immediately disable cleanup. RNNoise model state is reinitialized
+          only on the control thread after acquiring the render guard; cleanup stays
+          off until the user explicitly enables it again. Failed initialization stays
+          fail-closed and is reported. No local AGC is added.
+          Test with pitch shift and mixer off first.
 
           MIXER CONTROLS
           The dedicated Mixer tab includes microphone input gain, 3-band Bass/Mid/Treble EQ,
@@ -291,19 +327,19 @@ jobs:
           license notices are included with the package and source.
           EOF
           cd package-track
-          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v14-Install.zip" .
-          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v14-Install.zip" "$GITHUB_WORKSPACE/dist/"
-          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v14.dylib"
-          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v14.dylib" -verify_arch arm64
-          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v14.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
+          zip -qry "$GITHUB_WORKSPACE/DeepVoice-Mixer-v17-Install.zip" .
+          cp "$GITHUB_WORKSPACE/DeepVoice-Mixer-v17-Install.zip" "$GITHUB_WORKSPACE/dist/"
+          file "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib"
+          xcrun --sdk iphoneos lipo "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib" -verify_arch arm64
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/DeepVoice-Mixer-v17.dylib" > "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DeepVoice-Mixer-v14
+          name: DeepVoice-Mixer-v17
           path: |
-            dist/DeepVoice-Mixer-v14.dylib
-            dist/DeepVoice-Mixer-v14-Install.zip
+            dist/DeepVoice-Mixer-v17.dylib
+            dist/DeepVoice-Mixer-v17-Install.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
