@@ -15,7 +15,7 @@ This directory starts a clean, independently testable processing engine. It does
 
 ## What this is not
 
-This is an engine SDK prototype, **not an installable IPA or Roblox-ready Dylib**. It does not hook Core Audio or Roblox. The current Roblox bridge still supplies mono PCM16 from a validated VPIO capture route; an integration adapter must convert that buffer to Float32, call this engine, and convert back. That bridge is deliberately not enabled until the standalone engine passes CI and real-device testing.
+This is an engine SDK prototype. The workflow emits a Mach-O ARM64 dynamic library named `DeepVoiceNext-Engine.dylib`, but it exports only the `DVN_*` C API. It has no constructor, Roblox hooks, UI, or automatic microphone processing, so loading it alone does not change voice. The current Roblox bridge still supplies mono PCM16 from a validated VPIO capture route; an integration adapter must convert that buffer to Float32, call this engine, and convert back. That bridge is deliberately not enabled until the standalone engine passes CI and real-device testing.
 
 It is not a system-wide virtual microphone. An ordinary iOS app or Dylib cannot publish a microphone input for every unrelated app.
 
