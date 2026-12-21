@@ -130,6 +130,36 @@ jobs:
           file dist/DeepVoiceNext-iOS-arm64/libDeepVoiceNext.a
           xcrun --sdk iphoneos lipo -info dist/DeepVoiceNext-iOS-arm64/libDeepVoiceNext.a
 
+      - name: Link standalone iOS ARM64 engine Dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          OUT="dist/DeepVoiceNext-iOS-arm64"
+          mkdir -p "$OUT"
+
+          xcrun --sdk iphoneos clang++ \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -dynamiclib \
+            -Wl,-all_load "$OUT/libDeepVoiceNext.a" -Wl,-noall_load \
+            -Wl,-undefined,error \
+            -Wl,-install_name,@rpath/DeepVoiceNext-Engine.dylib \
+            -Wl,-headerpad_max_install_names \
+            -framework Accelerate \
+            -lm \
+            -o "$OUT/DeepVoiceNext-Engine.dylib"
+
+          file "$OUT/DeepVoiceNext-Engine.dylib"
+          xcrun --sdk iphoneos lipo -verify_arch arm64 "$OUT/DeepVoiceNext-Engine.dylib"
+          xcrun --sdk iphoneos nm -gU "$OUT/DeepVoiceNext-Engine.dylib" > "$OUT/EXPORTED-SYMBOLS.txt"
+          grep -q "_DVN_CreateVoiceEngine" "$OUT/EXPORTED-SYMBOLS.txt"
+          grep -q "_DVN_ProcessMonoFloat32" "$OUT/EXPORTED-SYMBOLS.txt"
+          grep -q "_DVN_DestroyVoiceEngine" "$OUT/EXPORTED-SYMBOLS.txt"
+          xcrun --sdk iphoneos otool -hv "$OUT/DeepVoiceNext-Engine.dylib" | tee "$OUT/MACHO-HEADER.txt"
+          grep -q "DYLIB" "$OUT/MACHO-HEADER.txt"
+          shasum -a 256 "$OUT/DeepVoiceNext-Engine.dylib" | tee "$OUT/DeepVoiceNext-Engine.dylib.sha256"
+
       - name: Package SDK and upstream notices
         shell: bash
         run: |
@@ -141,6 +171,17 @@ jobs:
           cp build-deps/pbshift/LICENSE "$OUT/LICENSE-pbshift.txt"
           cp build-deps/pbshift/THIRD_PARTY_NOTICES.md "$OUT/"
           cp build-deps/pbshift/third_party/pffft/LICENSE.txt "$OUT/LICENSE-pffft.txt"
+          cp "$OUT/DeepVoiceNext-Engine.dylib.sha256" "$OUT/"
+          cat > "$OUT/DYLIB-NOTICE.txt" <<'EOF'
+          DeepVoiceNext-Engine.dylib is a Mach-O ARM64 dynamic library containing only the
+          Deep Voice Next DSP engine and its exported DVN_* C API.
+          It is not the integrated Roblox tweak: it contains no AudioUnit hooks, constructor,
+          UI or automatic microphone processing. Loading it alone does not change microphone audio.
+          A host tweak must call DVN_CreateVoiceEngine / DVN_ProcessMonoFloat32 and manage
+          the audio route, sample format, latency, lifecycle and code signing.
+          Standard iOS app bundles do not support arbitrary standalone third-party .dylib files;
+          use only with a compatible authorized injection/host environment and sign it as required.
+          EOF
           (cd dist && zip -qr DeepVoiceNext-iOS-arm64.zip DeepVoiceNext-iOS-arm64)
           shasum -a 256 dist/DeepVoiceNext-iOS-arm64.zip | tee dist/DeepVoiceNext-iOS-arm64.sha256
 
@@ -151,5 +192,7 @@ jobs:
           path: |
             dist/DeepVoiceNext-iOS-arm64.zip
             dist/DeepVoiceNext-iOS-arm64.sha256
+            dist/DeepVoiceNext-iOS-arm64/DeepVoiceNext-Engine.dylib
+            dist/DeepVoiceNext-iOS-arm64/DeepVoiceNext-Engine.dylib.sha256
           if-no-files-found: error
           retention-days: 30
