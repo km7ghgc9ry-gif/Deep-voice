@@ -1,0 +1,154 @@
+name: Build Deep Voice Next Engine (experimental)
+
+on:
+  push:
+    branches:
+      - experiment/deep-voice-next-engine
+    paths:
+      - "DeepVoiceNext/**"
+      - ".github/workflows/build-deep-voice-next.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      PBSHIFT_SHA: fe4314bae720c844a0d009e94cf330c7772b82f1
+      PFFFT_SHA: c136dfb36314058c8e2fcbca5cd5a113b083ea26
+      SIGNALSMITH_LINEAR_SHA: de55e6a50ffcf6f8f43f649692d94691c7025151
+
+    steps:
+      - name: Checkout experiment
+        uses: actions/checkout@v4
+
+      - name: Verify Apple toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+          git --version
+
+      - name: Fetch locked upstream source dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-deps
+          git clone https://github.com/pbtechlab/pbshift.git build-deps/pbshift
+          git -C build-deps/pbshift checkout --detach "$PBSHIFT_SHA"
+
+          git clone https://github.com/marton78/pffft.git build-deps/pffft
+          git -C build-deps/pffft checkout --detach "$PFFFT_SHA"
+
+          git clone https://github.com/Signalsmith-Audio/linear.git build-deps/signalsmith-linear
+          git -C build-deps/signalsmith-linear checkout --detach "$SIGNALSMITH_LINEAR_SHA"
+
+          mkdir -p build-deps/pbshift/third_party
+          mv build-deps/pffft build-deps/pbshift/third_party/pffft
+          mv build-deps/signalsmith-linear build-deps/pbshift/third_party/signalsmith-linear
+
+          python3 - <<'PY'
+          from pathlib import Path
+          cmake_file = Path("build-deps/pbshift/CMakeLists.txt")
+          text = cmake_file.read_text(encoding="utf-8")
+          old = "target_compile_options(pffft_static PRIVATE -O2 -mavx)"
+          new = "target_compile_options(pffft_static PRIVATE -O2)"
+          if text.count(old) != 1:
+              raise SystemExit("Expected exactly one upstream AVX option to patch")
+          cmake_file.write_text(text.replace(old, new), encoding="utf-8")
+          print("Patched only the unsupported -mavx build flag for iOS ARM64 portability")
+          PY
+
+          git -C build-deps/pbshift rev-parse HEAD
+          git -C build-deps/pbshift status --short
+
+      - name: Run upstream host regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S build-deps/pbshift -B build/host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/host --parallel 3 --target \
+            pbshift pffft_static \
+            test_core test_streaming test_voice realtime_insert \
+            test_speech_state test_resampler_readiness \
+            test_transient_packets test_speech_pitch_residue
+          ctest --test-dir build/host --output-on-failure
+
+      - name: Test Deep Voice Next adapter on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          PB="build-deps/pbshift"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -IDeepVoiceNext/include \
+            -I"$PB/include" \
+            DeepVoiceNext/src/DVNVoiceEngine.cpp \
+            DeepVoiceNext/tests/DVNVoiceEngineTests.cpp \
+            build/host/libpbshift.a \
+            build/host/libpffft_static.a \
+            -lm \
+            -o build/dvn-engine-tests
+          ./build/dvn-engine-tests
+          python3 DeepVoiceNext/tests/RealtimeBoundaryTests.py
+
+      - name: Build pbshift for iOS device ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S build-deps/pbshift -B build/ios-arm64 \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+          cmake --build build/ios-arm64 --parallel 3 --target pbshift pffft_static
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang++ \
+            -target arm64-apple-ios15.0 \
+            -isysroot "$SDK_PATH" \
+            -std=c++17 -O3 -fPIC \
+            -IDeepVoiceNext/include \
+            -Ibuild-deps/pbshift/include \
+            -c DeepVoiceNext/src/DVNVoiceEngine.cpp \
+            -o build/ios-arm64/DVNVoiceEngine.o
+
+          mkdir -p dist/DeepVoiceNext-iOS-arm64
+          xcrun --sdk iphoneos libtool -static \
+            -o dist/DeepVoiceNext-iOS-arm64/libDeepVoiceNext.a \
+            build/ios-arm64/DVNVoiceEngine.o \
+            build/ios-arm64/libpbshift.a \
+            build/ios-arm64/libpffft_static.a
+
+          file dist/DeepVoiceNext-iOS-arm64/libDeepVoiceNext.a
+          xcrun --sdk iphoneos lipo -info dist/DeepVoiceNext-iOS-arm64/libDeepVoiceNext.a
+
+      - name: Package SDK and upstream notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="dist/DeepVoiceNext-iOS-arm64"
+          cp DeepVoiceNext/include/DVNVoiceEngine.h "$OUT/"
+          cp DeepVoiceNext/README.md "$OUT/README-EXPERIMENTAL.txt"
+          cp DeepVoiceNext/UPSTREAM_LOCKS.md "$OUT/"
+          cp build-deps/pbshift/LICENSE "$OUT/LICENSE-pbshift.txt"
+          cp build-deps/pbshift/THIRD_PARTY_NOTICES.md "$OUT/"
+          cp build-deps/pbshift/third_party/pffft/LICENSE.txt "$OUT/LICENSE-pffft.txt"
+          (cd dist && zip -qr DeepVoiceNext-iOS-arm64.zip DeepVoiceNext-iOS-arm64)
+          shasum -a 256 dist/DeepVoiceNext-iOS-arm64.zip | tee dist/DeepVoiceNext-iOS-arm64.sha256
+
+      - name: Upload experimental SDK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeepVoiceNext-iOS-arm64
+          path: |
+            dist/DeepVoiceNext-iOS-arm64.zip
+            dist/DeepVoiceNext-iOS-arm64.sha256
+          if-no-files-found: error
+          retention-days: 30
