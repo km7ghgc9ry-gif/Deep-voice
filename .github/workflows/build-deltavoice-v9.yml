@@ -1,0 +1,97 @@
+name: Build DeltaVoice-v9 Dylib
+
+on:
+  push:
+    branches:
+      - build/deltavoice-v9
+    paths:
+      - "DeltaVoice-v9.zip"
+      - ".github/workflows/build-deltavoice-v9.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Verify uploaded archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s DeltaVoice-v9.zip
+          unzip -t DeltaVoice-v9.zip
+          mkdir -p source dist package
+          unzip -oq DeltaVoice-v9.zip -d source
+          test -s source/main.m
+          test -s source/dsp.h
+          echo "Source archive verified."
+
+      - name: Build arm64 iOS dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib -fobjc-arc -O3 \
+            -Isource \
+            -framework UIKit \
+            -framework AudioToolbox \
+            -framework Foundation \
+            -install_name @rpath/DeltaVoice-v9.dylib \
+            source/main.m \
+            -o dist/DeltaVoice-v9.dylib
+
+      - name: Ad-hoc sign and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --force --sign - dist/DeltaVoice-v9.dylib
+          codesign --verify --strict --verbose=2 dist/DeltaVoice-v9.dylib
+          xcrun --sdk iphoneos lipo dist/DeltaVoice-v9.dylib -verify_arch arm64
+          file dist/DeltaVoice-v9.dylib
+          shasum -a 256 dist/DeltaVoice-v9.dylib > dist/SHA256SUMS.txt
+
+      - name: Prepare install package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/DeltaVoice-v9.dylib package/
+          cat > package/README-AR.txt <<'EOF'
+          DELTAVOICE v9 — ARM64 iOS Dylib
+
+          Built from the uploaded main.m and dsp.h source archive.
+          Minimum deployment target: iOS 15.0.
+          Architecture: arm64.
+          Code signature: ad-hoc only. This is not signed with your personal
+          certificate and is not an IPA.
+
+          The tweak adds an in-app voice mode button:
+          Off -> Natural -> Deep -> Deeper.
+          It hooks AudioUnitRender bus 1 and processes mono mic samples when
+          a supported stream format is observed. Runtime behavior, audio quality,
+          compatibility with a specific Roblox/Delta build, and echo behavior
+          have not been validated on a physical iPhone.
+
+          Stop using it and remove the dylib if you hear distortion, interruptions,
+          crashes, or other unexpected audio behavior.
+          EOF
+          cp dist/SHA256SUMS.txt package/
+          (cd package && zip -qry ../dist/DeltaVoice-v9-Install.zip .)
+          shasum -a 256 dist/DeltaVoice-v9-Install.zip >> dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeltaVoice-v9-iOS-arm64
+          path: |
+            dist/DeltaVoice-v9.dylib
+            dist/DeltaVoice-v9-Install.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
