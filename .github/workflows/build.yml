@@ -1,4 +1,4 @@
-name: DeltaVoice v9.2 iOS ARM64
+name: DeltaVoice v9.2 iOS ARM64 Build
 
 on:
   push:
@@ -50,26 +50,26 @@ jobs:
             -framework AudioToolbox \
             -framework Foundation \
             -framework QuartzCore \
-            -install_name @rpath/DeltaVoice-v9.dylib \
+            -install_name @rpath/DeltaVoice-v9.2.dylib \
             source/main.m \
-            -o dist/DeltaVoice-v9.dylib
+            -o dist/DeltaVoice-v9.2.dylib
 
       - name: Ad-hoc sign and verify
         shell: bash
         run: |
           set -euo pipefail
-          test -s dist/DeltaVoice-v9.dylib
-          codesign --force --sign - dist/DeltaVoice-v9.dylib
-          codesign --verify --strict --verbose=2 dist/DeltaVoice-v9.dylib
-          xcrun --sdk iphoneos lipo dist/DeltaVoice-v9.dylib -verify_arch arm64
-          file dist/DeltaVoice-v9.dylib
-          shasum -a 256 dist/DeltaVoice-v9.dylib > dist/SHA256SUMS.txt
+          test -s dist/DeltaVoice-v9.2.dylib
+          codesign --force --sign - dist/DeltaVoice-v9.2.dylib
+          codesign --verify --strict --verbose=2 dist/DeltaVoice-v9.2.dylib
+          xcrun --sdk iphoneos lipo dist/DeltaVoice-v9.2.dylib -verify_arch arm64
+          file dist/DeltaVoice-v9.2.dylib
+          shasum -a 256 dist/DeltaVoice-v9.2.dylib > dist/SHA256SUMS.txt
 
       - name: Prepare install package
         shell: bash
         run: |
           set -euo pipefail
-          cp dist/DeltaVoice-v9.dylib package/
+          cp dist/DeltaVoice-v9.2.dylib package/
           cp source/PLAN-AR.md package/
           cat > package/README-AR.txt <<'EOF'
           DELTAVOICE v9.2 — ARM64 iOS Dylib
@@ -99,7 +99,7 @@ jobs:
           name: DeltaVoice-v9.2-iOS-arm64
           path: |
             dist/DeltaVoice-v9.2-Install.zip
-            dist/DeltaVoice-v9.dylib
+            dist/DeltaVoice-v9.2.dylib
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
