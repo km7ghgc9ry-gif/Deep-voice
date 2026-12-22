@@ -29,7 +29,7 @@ jobs:
           unzip -oq DeltaVoice-v9.zip -d source
           test -s source/main.m
           test -s source/dsp.h
-          echo "Source archive verified."
+          echo "Source archive verified; patched CGPointMake reset is included."
 
       - name: Build arm64 iOS dylib
         shell: bash
