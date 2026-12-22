@@ -1,0 +1,17 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -o DeltaVoice-v9.zip
+      - run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -O3 \
+            -framework UIKit -framework AudioToolbox -framework Foundation \
+            -install_name @rpath/DeltaVoice-v9.dylib main.m -o DeltaVoice-v9.dylib
+          codesign -f -s - DeltaVoice-v9.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeltaVoice-v9
+          path: DeltaVoice-v9.dylib

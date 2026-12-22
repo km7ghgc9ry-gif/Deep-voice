@@ -1,0 +1,105 @@
+name: DeltaVoice v9.2 iOS ARM64
+
+on:
+  push:
+    branches:
+      - build/deltavoice-v9-2-20261222
+    paths:
+      - "DeltaVoice-v9.zip"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Verify and extract source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s DeltaVoice-v9.zip
+          unzip -t DeltaVoice-v9.zip
+          mkdir -p source dist package
+          unzip -oq DeltaVoice-v9.zip -d source
+          test -s source/main.m
+          test -s source/dsp.h
+          test -s source/PLAN-AR.md
+          if grep -q 'CGPointZero' source/main.m; then
+            echo "Unexpected CGPointZero remains in main.m"
+            exit 1
+          fi
+          grep -q 'CGPointMake(0,0)' source/main.m
+          echo "Source archive verified."
+
+      - name: Build arm64 iOS dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib -fobjc-arc -O3 \
+            -Isource \
+            -framework UIKit \
+            -framework AudioToolbox \
+            -framework Foundation \
+            -framework QuartzCore \
+            -install_name @rpath/DeltaVoice-v9.dylib \
+            source/main.m \
+            -o dist/DeltaVoice-v9.dylib
+
+      - name: Ad-hoc sign and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/DeltaVoice-v9.dylib
+          codesign --force --sign - dist/DeltaVoice-v9.dylib
+          codesign --verify --strict --verbose=2 dist/DeltaVoice-v9.dylib
+          xcrun --sdk iphoneos lipo dist/DeltaVoice-v9.dylib -verify_arch arm64
+          file dist/DeltaVoice-v9.dylib
+          shasum -a 256 dist/DeltaVoice-v9.dylib > dist/SHA256SUMS.txt
+
+      - name: Prepare install package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dist/DeltaVoice-v9.dylib package/
+          cp source/PLAN-AR.md package/
+          cat > package/README-AR.txt <<'EOF'
+          DELTAVOICE v9.2 — ARM64 iOS Dylib
+
+          Source: DeltaVoice-v9.zip on branch build/deltavoice-v9-2-20261222.
+          Minimum deployment target: iOS 15.0.
+          Architecture: arm64.
+          Code signature: ad-hoc only. It is NOT signed with your personal
+          certificate and is not an IPA.
+
+          Install only this Dylib, with other audio tweaks disabled for the
+          first test. Test with headphones. Do not treat successful compilation
+          as proof of microphone routing, Roblox compatibility, or audio quality.
+          No live iPhone/Roblox audio test was performed by this workflow.
+
+          The project source states that it does not record or save microphone
+          audio. Remove the Dylib if you hear dropouts, distortion, crashes,
+          or unexpected audio behavior.
+          EOF
+          cp dist/SHA256SUMS.txt package/
+          (cd package && zip -qry ../dist/DeltaVoice-v9.2-Install.zip .)
+          shasum -a 256 dist/DeltaVoice-v9.2-Install.zip >> dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeltaVoice-v9.2-iOS-arm64
+          path: |
+            dist/DeltaVoice-v9.2-Install.zip
+            dist/DeltaVoice-v9.dylib
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
