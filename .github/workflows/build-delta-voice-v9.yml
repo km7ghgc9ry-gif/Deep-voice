@@ -1,0 +1,54 @@
+name: Build DeltaVoice v9
+
+on:
+  push:
+    branches:
+      - build/delta-voice-v9
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build ARM64 iOS dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O3 \
+            -framework UIKit \
+            -framework AudioToolbox \
+            -framework Foundation \
+            -I DeltaVoice-v9 \
+            DeltaVoice-v9/main.m \
+            -o dist/DeltaVoice-v9.dylib
+
+          codesign -f -s - dist/DeltaVoice-v9.dylib
+
+      - name: Verify architecture and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          lipo -verify_arch arm64 dist/DeltaVoice-v9.dylib
+          codesign --verify --verbose=2 dist/DeltaVoice-v9.dylib
+          file dist/DeltaVoice-v9.dylib
+          shasum -a 256 dist/DeltaVoice-v9.dylib | tee dist/SHA256SUMS.txt
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeltaVoice-v9
+          path: dist/
+          if-no-files-found: error
